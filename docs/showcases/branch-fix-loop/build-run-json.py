@@ -1,8 +1,5 @@
 #!/usr/bin/env python3
-"""Assemble the machine-readable run.json for the branch-fix-loop showcase.
-
-Reads live state (git SHAs, DB rows, artifacts) — never fabricates. Any
-missing piece is recorded as {"status": "absent"} rather than invented.
+"""Assemble run.json for the branch-fix-loop showcase from live state (git SHAs, DB rows, artifacts); a missing piece is recorded as {"status": "absent"}, never invented.
 
 Usage: build-run-json.py <data-home> <fixture-repo> <out-path>
 """

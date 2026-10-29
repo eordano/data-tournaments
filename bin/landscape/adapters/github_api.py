@@ -1,22 +1,14 @@
-"""github_api adapter: parse ALREADY-FETCHED GitHub REST v3 JSON into
-frozen EvidenceRefs.
-
-Trust rule: issue / PR / release BODIES are user-authored external text —
-TIER3_EXTERNAL, always. Factual metadata (number, state, dates, head/base
-sha, tag name) appears only in the excerpt HEADER line; it does not upgrade
-the tier, because the ref carries the untrusted body text.
-
-Parsing functions take plain dicts (fixture-tested, no network). ``fetch``
-uses urllib against api.github.com and is exercised only by
-RUN_LIVE_TESTS-gated tests.
+"""github_api adapter: already-fetched REST v3 JSON -> EvidenceRefs. Bodies are
+user-authored, so every ref is TIER3_EXTERNAL; factual metadata sits only in the excerpt
+header line. ``fetch`` (urllib, api.github.com) is exercised only by RUN_LIVE_TESTS-gated
+tests.
 """
 from __future__ import annotations
 
 import json
 import urllib.request
-from typing import Optional
 
-from bin.landscape.adapters._text import bounded_excerpt, now_iso
+from bin.landscape.adapters._text import bounded_excerpt, limit_bounds, now_iso
 from bin.landscape.evidence import (
     MAX_EXCERPT_CHARS,
     BrowsableLink,
@@ -28,8 +20,7 @@ from bin.landscape.evidence import (
 API_ROOT = "https://api.github.com"
 
 class GitHubPayloadError(ValueError):
-    """A payload dict is not the GitHub REST v3 shape we expect. Raised
-    loudly — silently skipping malformed evidence would hide data loss."""
+    """Payload is not the REST v3 shape; raised, never skipped."""
 
 def _require(payload: dict, key: str, kind: str):
     """Fetch a required field or raise a clear GitHubPayloadError."""
@@ -39,7 +30,7 @@ def _require(payload: dict, key: str, kind: str):
         raise GitHubPayloadError(f"{kind} payload missing required field {key!r}")
     return payload[key]
 
-def _browsable(url: str, label: str, kind: str) -> Optional[BrowsableLink]:
+def _browsable(url: str, label: str, kind: str) -> BrowsableLink | None:
     if isinstance(url, str) and url.startswith("https://"):
         return BrowsableLink(label=label, url=url, kind=kind)
     return None
@@ -51,7 +42,7 @@ def _ref(
     revision: str,
     header: str,
     body: str,
-    link: Optional[BrowsableLink],
+    link: BrowsableLink | None,
     why: str,
     max_chars: int,
 ) -> EvidenceRef:
@@ -72,10 +63,9 @@ def issue_ref(
     repo: str, payload: dict, *, why: str, max_chars: int = MAX_EXCERPT_CHARS
 ) -> EvidenceRef:
     """``repo`` is ``owner/name``; ``payload`` a REST v3 issue dict."""
-    number = _require(payload, "number", "issue")
-    title = _require(payload, "title", "issue")
-    state = _require(payload, "state", "issue")
-    updated = _require(payload, "updated_at", "issue")
+    number, title, state, updated = (
+        _require(payload, k, "issue") for k in ("number", "title", "state", "updated_at")
+    )
     header = f"issue #{number} [{state}] {title} (updated {updated})"
     return _ref(
         source_type=SourceType.GITHUB_ISSUE,
@@ -94,12 +84,10 @@ def pr_ref(
     repo: str, payload: dict, *, why: str, max_chars: int = MAX_EXCERPT_CHARS
 ) -> EvidenceRef:
     """``payload`` is a REST v3 pull-request dict (has head/base)."""
-    number = _require(payload, "number", "pull request")
-    title = _require(payload, "title", "pull request")
-    state = _require(payload, "state", "pull request")
-    updated = _require(payload, "updated_at", "pull request")
-    head = _require(payload, "head", "pull request")
-    base = _require(payload, "base", "pull request")
+    number, title, state, updated, head, base = (
+        _require(payload, k, "pull request")
+        for k in ("number", "title", "state", "updated_at", "head", "base")
+    )
     head_sha = _require(head, "sha", "pull request head")
     base_sha = _require(base, "sha", "pull request base")
     header = (
@@ -124,10 +112,8 @@ def release_ref(
     tag = _require(payload, "tag_name", "release")
     name = payload.get("name") or tag
     published = _require(payload, "published_at", "release")
-    draft = payload.get("draft", False)
-    prerelease = payload.get("prerelease", False)
-    flags = "".join(
-        [" [draft]" if draft else "", " [prerelease]" if prerelease else ""]
+    flags = (" [draft]" if payload.get("draft", False) else "") + (
+        " [prerelease]" if payload.get("prerelease", False) else ""
     )
     header = f"release {tag} — {name}{flags} (published {published})"
     return _ref(
@@ -155,8 +141,7 @@ def parse(
     why: str,
     max_chars: int = MAX_EXCERPT_CHARS,
 ) -> list[EvidenceRef]:
-    """Parse a list of already-fetched payload dicts of ``kind``
-    (issues | pulls | releases). Malformed payloads raise, never skip."""
+    """``kind`` in issues | pulls | releases; malformed payloads raise."""
     try:
         parser = _PARSERS[kind]
     except KeyError:
@@ -167,20 +152,14 @@ def parse(
     return [parser(repo, p, why=why, max_chars=max_chars) for p in payloads]
 
 def collect(
-    config: dict, *, why: str, limits: Optional[dict] = None
+    config: dict, *, why: str, limits: dict | None = None
 ) -> list[EvidenceRef]:
-    """Adapter entrypoint for ALREADY-FETCHED data.
-
-    config: ``repo`` ('owner/name', required) plus any of ``issues`` /
-    ``pulls`` / ``releases`` — lists of REST v3 dicts.
-    limits: ``max_items`` per kind (default 30), ``max_chars`` per excerpt.
-    """
+    """config: ``repo`` ('owner/name'), ``issues``/``pulls``/``releases`` lists; limits:
+    ``max_items`` per kind (30), ``max_chars``."""
     repo = config.get("repo", "")
     if not repo or "/" not in repo:
         raise GitHubPayloadError("github_api config requires repo='owner/name'")
-    limits = limits or {}
-    max_items = max(1, int(limits.get("max_items", 30)))
-    max_chars = int(limits.get("max_chars", MAX_EXCERPT_CHARS))
+    max_items, max_chars = limit_bounds(limits, 30)
     refs: list[EvidenceRef] = []
     for kind in ("issues", "pulls", "releases"):
         payloads = config.get(kind)
@@ -191,10 +170,8 @@ def collect(
     return refs
 
 def fetch(config: dict, *, timeout: float = 20.0) -> dict:
-    """LIVE fetch of issues / pulls / releases for ``config['repo']`` from
-    api.github.com. Network code — exercised only by RUN_LIVE_TESTS-gated
-    tests. Returns a dict suitable to pass straight to ``collect``.
-    """
+    """LIVE fetch for ``config['repo']`` (RUN_LIVE_TESTS only); returns a ``collect``
+    config."""
     repo = config.get("repo", "")
     if not repo or "/" not in repo:
         raise GitHubPayloadError("fetch config requires repo='owner/name'")

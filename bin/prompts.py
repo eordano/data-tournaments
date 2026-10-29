@@ -1,16 +1,12 @@
-"""Prompt storage wrapper.
-
-Langfuse remains the preferred backend when its credentials are configured.
-For local development, the same API transparently falls back to a JSON store
-under ``DATA_TOURNAMENTS_HOME`` so drafting and domain runs do not require a
-Langfuse account.
-"""
+"""Prompt storage: Langfuse when credentials are configured, else a JSON store under
+``DATA_TOURNAMENTS_HOME``."""
 from __future__ import annotations
+
 import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+
 from langfuse import get_client
 
 
@@ -23,8 +19,8 @@ class PromptInfo:
     name: str
     versions: list[int] = field(default_factory=list)
     labels: set[str] = field(default_factory=set)
-    production_version: Optional[int] = None
-    candidate_version: Optional[int] = None
+    production_version: int | None = None
+    candidate_version: int | None = None
 
 
 def _use_local_store() -> bool:
@@ -86,11 +82,8 @@ def get(name: str, label: str = "production") -> str:
     return p.prompt
 
 
-def push(name: str, text: str, labels: Optional[list[str]] = None) -> int:
-    """Push a prompt version, idempotent on text equality with any existing
-    version among the requested labels (so re-pushing the same production
-    body returns the existing version instead of creating a duplicate).
-    """
+def push(name: str, text: str, labels: list[str] | None = None) -> int:
+    """Idempotent on text equality with any existing version among the requested labels."""
     if _use_local_store():
         requested_labels = labels or []
         data = _read_local_store()
@@ -141,7 +134,7 @@ def set_label(name: str, version: int, label: str) -> None:
     )
 
 
-def list() -> "list[PromptInfo]":
+def list() -> list[PromptInfo]:
     if _use_local_store():
         out = []
         for name, rows in _read_local_store()["prompts"].items():
@@ -166,11 +159,12 @@ def list() -> "list[PromptInfo]":
         resp = cli.api.prompts.list(page=page, limit=100)
         for meta in resp.data:
             info = out.setdefault(meta.name, PromptInfo(name=meta.name))
+            labels = meta.labels or []
             info.versions.append(meta.version)
-            info.labels.update(meta.labels or [])
-            if "production" in (meta.labels or []):
+            info.labels.update(labels)
+            if "production" in labels:
                 info.production_version = meta.version
-            if "candidate" in (meta.labels or []):
+            if "candidate" in labels:
                 info.candidate_version = meta.version
         if page >= resp.meta.total_pages:
             break

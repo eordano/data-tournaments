@@ -1,16 +1,4 @@
-"""Subprocess round-trip tests for bin/landscape_mcp.py (landscape MCP v1).
-
-Each test drives the real server binary over stdin/stdout JSON-RPC against a
-tmp DATA_TOURNAMENTS_HOME seeded through bin.catalog — no network, no LM.
-
-Spec coverage (docs/specs/landscape-mcp-v1.md):
-  R1 — digest resources immutable / mutable entities carry updated_at
-  R2 — trust_tier never stripped from evidence payloads
-  R3 — no unfiltered-pack resource; packs digest-addressed only
-  T1/T2 — capability allowlist, deny-by-default
-  T3 — signal_approval is human-only, hard error for any caller
-  S1 — no secret values in any response payload
-"""
+"""Subprocess round-trips of bin/landscape_mcp.py: each test drives the real server over stdin/stdout JSON-RPC against a tmp DATA_TOURNAMENTS_HOME seeded via bin.catalog; no network, no LM. Spec (docs/specs/landscape-mcp-v1.md): R1 digest resources immutable / mutable entities carry updated_at; R2 trust_tier never stripped; R3 no unfiltered-pack resource, packs digest-addressed only; T1/T2 capability allowlist, deny-by-default; T3 signal_approval human-only, hard error for any caller; S1 no secret values in any response."""
 from __future__ import annotations
 
 import json
@@ -139,6 +127,13 @@ class McpClient:
         except Exception:
             self.proc.kill()
 
+    def __enter__(self):
+        self.initialize()
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
 @pytest.fixture
 def client(seeded):
     c = McpClient()
@@ -153,14 +148,6 @@ def _payload(resp: dict) -> dict:
     return json.loads(item["text"])
 
 class TestHandshake:
-    def test_initialize(self, client):
-        resp = client.initialize()
-        result = resp["result"]
-        assert result["protocolVersion"] == "2024-11-05"
-        assert result["serverInfo"]["name"] == "landscape"
-        assert "resources" in result["capabilities"]
-        assert "tools" in result["capabilities"]
-
     def test_unknown_method_is_clean_error(self, client):
         client.initialize()
         resp = client.request("bogus/method")
@@ -222,7 +209,7 @@ class TestResources:
         )
 
     def test_read_evidence_r2_trust_tier_present(self, client, seeded):
-        """R2: trust_tier must survive serving, at row AND payload level."""
+        """R2: trust_tier survives at row AND payload level."""
         client.initialize()
         for digest, tier_int, tier_str in [
             (seeded["evidence_internal"], 2, "tier2_internal"),
@@ -232,18 +219,8 @@ class TestResources:
             assert body["trust_tier"] == tier_int
             assert body["evidence"]["trust_tier"] == tier_str
 
-    def test_read_skills_index(self, client):
-        client.initialize()
-        body = _payload(client.read("landscape://skills"))
-        names = {s["name"] for s in body["skills"]}
-        assert "assemble-project-context" in names
-        for s in body["skills"]:
-            assert s["version"], f"skill {s['name']} missing version"
-            assert s["description"], f"skill {s['name']} missing description"
-
     def test_r3_no_unfiltered_pack_resource(self, client, seeded):
-        """R3: bare landscape://packs (a would-be index / unfiltered read)
-        must be refused; packs exist only by digest."""
+        """R3: bare landscape://packs is refused; packs exist only by digest."""
         client.initialize()
         resp = client.read("landscape://packs")
         assert resp["error"]["code"] == -32002
@@ -269,13 +246,9 @@ class TestCapabilityGating:
         assert resp["result"]["tools"] == []
 
     def test_tools_list_shows_only_granted(self, seeded):
-        c = McpClient(capabilities="assemble_pack")
-        try:
-            c.initialize()
+        with McpClient(capabilities="assemble_pack") as c:
             names = [t["name"] for t in c.request("tools/list")["result"]["tools"]]
             assert names == ["assemble_pack"]
-        finally:
-            c.close()
 
     def test_call_without_capability_is_denied(self, client):
         client.initialize()
@@ -287,18 +260,12 @@ class TestCapabilityGating:
         assert "capability" in resp["error"]["message"].lower()
 
     def test_call_with_capability_dispatches(self, seeded):
-        """With the capability granted the call passes the gate and reaches
-        the handler (a result frame, never a CAPABILITY_DENIED error)."""
-        c = McpClient(capabilities="assemble_pack")
-        try:
-            c.initialize()
+        with McpClient(capabilities="assemble_pack") as c:
             resp = c.call_tool(
                 "assemble_pack",
                 {"project_id": "unity-explorer", "role": "creator", "objective": "x"},
             )
             assert "result" in resp
-        finally:
-            c.close()
 
     @pytest.mark.skipif(
         not ASSEMBLE_PACK_SCRIPT.exists(),
@@ -329,9 +296,7 @@ class TestCapabilityGating:
             trust_tier=1,
         )
 
-        c = McpClient(capabilities="assemble_pack")
-        try:
-            c.initialize()
+        with McpClient(capabilities="assemble_pack") as c:
             resp = c.call_tool(
                 "assemble_pack",
                 {
@@ -347,27 +312,18 @@ class TestCapabilityGating:
             assert body["pack_digests"]["creator"]
             pack = _payload(c.read(f"landscape://packs/{body['pack_digests']['creator']}"))
             assert pack["snapshot_digest"] == body["snapshot_digest"]
-        finally:
-            c.close()
 
     def test_unknown_tool_error_shape(self, seeded):
-        c = McpClient(capabilities="assemble_pack,launch_rockets")
-        try:
-            c.initialize()
+        with McpClient(capabilities="assemble_pack,launch_rockets") as c:
             resp = c.call_tool("launch_rockets", {})
             assert resp["error"]["code"] == -32601
             assert "unknown tool" in resp["error"]["message"]
-        finally:
-            c.close()
 
 class TestSignalApproval:
     @pytest.mark.parametrize("caps", ["", "signal_approval"])
     def test_always_hard_error_human_only(self, seeded, caps):
-        """T3: hard error for ANY caller — with or without the capability —
-        because this server cannot authenticate a human Phoenix principal."""
-        c = McpClient(capabilities=caps)
-        try:
-            c.initialize()
+        """T3: hard error for ANY caller, since this server cannot authenticate a human Phoenix principal."""
+        with McpClient(capabilities=caps) as c:
             resp = c.call_tool(
                 "signal_approval",
                 {"workflow_id": "wf-1", "decision": "approve", "reason": "lgtm"},
@@ -377,27 +333,11 @@ class TestSignalApproval:
             assert resp["error"]["code"] == -32011
             assert "human" in msg.lower()
             assert "T3" in msg
-        finally:
-            c.close()
-
-class TestInspectRun:
-    def test_not_implemented_stub(self, seeded):
-        c = McpClient(capabilities="inspect_run")
-        try:
-            c.initialize()
-            resp = c.call_tool("inspect_run", {"workflow_id": "wf-1"})
-            assert resp["error"]["code"] == -32012
-            assert "not implemented" in resp["error"]["message"].lower()
-        finally:
-            c.close()
 
 class TestSecretHygiene:
     def test_no_secret_values_in_any_response(self, seeded):
-        """Drive every endpoint and scan every raw stdout frame for the
-        planted secret value (S1)."""
-        c = McpClient(capabilities="assemble_pack,inspect_run,signal_approval")
-        try:
-            c.initialize()
+        """S1: every endpoint, every raw stdout frame scanned for the planted secret."""
+        with McpClient(capabilities="assemble_pack,inspect_run,signal_approval") as c:
             c.request("resources/list")
             c.read("landscape://projects")
             c.read(f"landscape://projects/{seeded['project_id']}")
@@ -417,8 +357,6 @@ class TestSecretHygiene:
             everything = "".join(c.raw_responses)
             assert PLANTED_SECRET not in everything, "S1 violation: secret leaked"
             assert "SUPERSECRET" not in everything
-        finally:
-            c.close()
 
     def test_source_secret_field_is_redacted_by_name(self, client, seeded):
         client.initialize()

@@ -1,15 +1,5 @@
 defmodule TournamentUi.LlmModels do
-  @moduledoc """
-  Fetch model ids from the configured OpenAI-compatible gateway.
-
-  OpenRouter uses a deliberate frontier panel rather than a volatile
-  popularity ranking. Other compatible gateways expose their complete,
-  alphabetically sorted model list.
-
-  Used by the /prompts page to populate judge + reflection model dropdowns
-  on "Run optimizer." Read-only; swallows errors and returns [] so a flaky
-  gateway can't take down the page.
-  """
+  @moduledoc "Model ids from the OpenAI-compatible gateway (a fixed frontier panel on OpenRouter, the full sorted list elsewhere); errors yield []."
 
   @frontier_models [
     "moonshotai/kimi-k3",

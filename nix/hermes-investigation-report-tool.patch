@@ -1,0 +1,73 @@
+--- a/tools/file_tools.py
++++ b/tools/file_tools.py
+@@ -1341,6 +1341,52 @@ def _handle_write_file(args, **kw):
+     ))
+ 
+ 
++
++def _handle_submit_investigation_report(args, **kw):
++    """Serialize the fixed campaign report through the normal file-write guards."""
++    fields = {"summary", "owner", "evidence", "checks", "unresolved"}
++    if not isinstance(args, dict) or set(args) != fields:
++        return tool_error("Report requires exactly summary, owner, evidence, checks and unresolved.")
++    def valid_text(value):
++        return isinstance(value, str) and bool(value.strip()) and len(value) <= 4000
++    if not all(valid_text(args[name]) for name in ("summary", "owner")):
++        return tool_error("Summary and owner must be nonempty strings of at most 4000 characters.")
++    for name in ("evidence", "checks", "unresolved"):
++        values = args[name]
++        if (not isinstance(values, list) or not 1 <= len(values) <= 20
++                or not all(valid_text(value) for value in values)
++                or len(set(value.strip() for value in values)) != len(values)):
++            return tool_error("Report arrays require 1-20 distinct nonempty strings of at most 4000 characters.")
++    content = json.dumps(args, ensure_ascii=False, sort_keys=True) + "\n"
++    if len(content.encode("utf-8")) > 32768:
++        return tool_error("Investigation report exceeds 32768 UTF-8 bytes.")
++    root = os.environ.get("CAMPAIGN_WORKTREE_ROOT", "")
++    if not root or not os.path.isabs(root):
++        return tool_error("Trusted campaign worktree root is missing or not absolute.")
++    return write_file_tool(
++        path=os.path.join(root, ".data-tournaments-investigation-v1.json"), content=content,
++        task_id=kw.get("task_id") or "default", cross_profile=False,
++        session_id=kw.get("session_id"),
++    )
++
++
++SUBMIT_INVESTIGATION_REPORT_SCHEMA = {
++    "name": "submit_investigation_report",
++    "description": "Save a campaign investigation report as structured data to its fixed report filename. Supply fields directly, without JSON string escaping or shell commands. Uses normal file-write guards. This records findings for independent review; it does not establish a fix or review approval.",
++    "parameters": {
++        "type": "object",
++        "properties": {
++            "summary": {"type": "string", "minLength": 1, "maxLength": 4000},
++            "owner": {"type": "string", "minLength": 1, "maxLength": 4000},
++            **{name: {"type": "array", "minItems": 1, "maxItems": 20,
++                      "uniqueItems": True, "items": {"type": "string", "minLength": 1, "maxLength": 4000}}
++               for name in ("evidence", "checks", "unresolved")},
++        },
++        "required": ["summary", "owner", "evidence", "checks", "unresolved"],
++        "additionalProperties": False,
++    },
++}
++
+ def _handle_patch(args, **kw):
+     from hermes_cli.observability.shared_metrics_harness import record_file_edit
+ 
+@@ -1394,6 +1440,7 @@ def _read_file_schema_overrides():
+ 
+ 
+ registry.register(name="read_file", toolset="file", schema=READ_FILE_SCHEMA, handler=_handle_read_file, check_fn=_check_file_reqs, emoji="📖", max_result_size_chars=100_000, dynamic_schema_overrides=_read_file_schema_overrides)
++registry.register(name="submit_investigation_report", toolset="file", schema=SUBMIT_INVESTIGATION_REPORT_SCHEMA, handler=_handle_submit_investigation_report, check_fn=_check_file_reqs, emoji="✍️", max_result_size_chars=100_000)
+ registry.register(name="write_file", toolset="file", schema=WRITE_FILE_SCHEMA, handler=_handle_write_file, check_fn=_check_file_reqs, emoji="✍️", max_result_size_chars=100_000)
+ def _patch_schema_overrides():
+     """Layer the V4A patch mode onto the base replace-only schema for
+--- a/toolsets.py
++++ b/toolsets.py
+@@ -12,6 +12,7 @@ _HERMES_CORE_TOOLS = [
+     "web_search", "web_extract",
+     "terminal", "process_manage",
+     "read_file", "write_file", "patch", "search_files",
++    "submit_investigation_report",
+     "vision_analyze", "image_generate",
+     "skills_list", "skill_view", "skill_manage",
+     "browser_navigate", "browser_snapshot", "browser_click",

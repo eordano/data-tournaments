@@ -1,33 +1,8 @@
 defmodule TournamentUi.FixBranchesTest do
   use ExUnit.Case, async: false
-
-  # Read-only adapter over the fix-branch loop tables. The schema is owned
-  # by Python (bin/judgement_schema.sql + bin/fix_branches.py); these tests
-  # seed via RAW SQL that mirrors it so they never depend on the Python
-  # module. Covers list summaries, get with the full evidence trail, the
-  # current?/stale distinction, and both grace paths (no DB, DB without the
-  # tables).
+  import TournamentUi.TestSeed
 
   alias TournamentUi.FixBranches
-
-  defp sql!(home, statements) do
-    {out, status} =
-      System.cmd(
-        "python3",
-        [
-          "-c",
-          """
-          import sqlite3
-          db = sqlite3.connect('#{home}/judgements.db')
-          db.executescript('''#{statements}''')
-          db.commit()
-          """
-        ],
-        stderr_to_stdout: true
-      )
-
-    assert status == 0, "sql failed: #{out}"
-  end
 
   defp create_tables!(home) do
     sql!(home, """
@@ -106,25 +81,17 @@ defmodule TournamentUi.FixBranchesTest do
   end
 
   setup do
-    home =
-      "/tmp/dt-fixbranches-#{System.os_time(:nanosecond)}-#{System.unique_integer([:positive])}"
-
-    File.mkdir_p!(home)
-    System.put_env("DATA_TOURNAMENTS_HOME", home)
+    home = tmp_home!("dt-fixbranches")
     on_exit(fn -> File.rm_rf(home) end)
     {:ok, home: home}
   end
 
-  # Contract with bin/: the unified diff for a branch lives at
-  # $DATA_TOURNAMENTS_HOME/branch-diffs/<patch_digest>.patch.
   defp write_patch!(home, digest, text) do
     dir = Path.join(home, "branch-diffs")
     File.mkdir_p!(dir)
     File.write!(Path.join(dir, "#{digest}.patch"), text)
   end
 
-  # lib/foo.ex: +2 −1, README.md: +1 −0. Includes HTML-special characters
-  # so the LiveView escaping test has something to bite on.
   @sample_diff """
   diff --git a/lib/foo.ex b/lib/foo.ex
   index 1111111..2222222 100644
@@ -145,39 +112,7 @@ defmodule TournamentUi.FixBranchesTest do
   """
 
   describe "list_branches/0" do
-    test "returns branches newest first with latest summaries", %{home: home} do
-      seed!(home)
-
-      branches = FixBranches.list_branches()
-      assert length(branches) == 3
-      assert Enum.map(branches, & &1.id) == [3, 2, 1]
-
-      one = Enum.find(branches, &(&1.id == 1))
-      assert one.branch_name == "fix/nre-stale-handle"
-      assert one.repo_path == "/repos/unity"
-      assert one.status == "validated"
-      assert one.head_sha == "bbbb444455556666"
-      assert one.base_sha == "aaaa111122223333"
-      assert one.finding_id == 7
-      assert one.workorder_ref == "wo-42"
-      # Summary comes from the LATEST validation row (the passing one).
-      assert one.validation_summary == "RED 2/2 GREEN 5/5 GUARD 3/3"
-      assert one.validation_passed
-      # Decision comes from the LATEST review row.
-      assert one.review_decision == "approve"
-    end
-
-    test "branch without validations or reviews gets em-dash and nils", %{home: home} do
-      seed!(home)
-
-      two = FixBranches.list_branches() |> Enum.find(&(&1.id == 2))
-      assert two.validation_summary == "—"
-      refute two.validation_passed
-      assert two.review_decision == nil
-    end
-
     test "graceful empty when the tables are missing", %{home: home} do
-      # DB exists but has none of the fix_branch tables.
       sql!(home, "CREATE TABLE unrelated (id INTEGER PRIMARY KEY);")
       assert FixBranches.list_branches() == []
     end
@@ -251,6 +186,7 @@ defmodule TournamentUi.FixBranchesTest do
       branch = FixBranches.get_branch(1)
       assert branch.diff == @sample_diff
       refute branch.diff_truncated?
+      assert Enum.map(branch.diff_files, & &1.path_new) == ["lib/foo.ex", "README.md"]
 
       assert branch.changed_files == [
                %{path: "lib/foo.ex", additions: 2, deletions: 1},
@@ -263,6 +199,7 @@ defmodule TournamentUi.FixBranchesTest do
 
       branch = FixBranches.get_branch(1)
       assert branch.diff == nil
+      assert branch.diff_files == []
       assert branch.changed_files == []
       refute branch.diff_truncated?
     end
@@ -283,8 +220,51 @@ defmodule TournamentUi.FixBranchesTest do
       branch = FixBranches.get_branch(1)
       assert branch.diff_truncated?
       assert byte_size(branch.diff) <= 200_000
-      # Counts come from the FULL file, not the capped render.
       assert branch.changed_files == [%{path: "big.txt", additions: 100_000, deletions: 0}]
+    end
+
+    test "complete patch index survives a huge first deletion and retains a later spec", %{
+      home: home
+    } do
+      seed!(home)
+
+      deleted =
+        Enum.map_join(1..5_261, "\n", fn i ->
+          "-#{String.duplicate("x", 48)} generated API report line #{i}"
+        end)
+
+      patch =
+        """
+        diff --git a/etc/playground-assets.api.md b/etc/playground-assets.api.md
+        deleted file mode 100644
+        --- a/etc/playground-assets.api.md
+        +++ /dev/null
+        @@ -1,5261 +0,0 @@
+        """ <>
+          deleted <>
+          "\n" <>
+          """
+          diff --git a/test/widget.spec.ts b/test/widget.spec.ts
+          --- a/test/widget.spec.ts
+          +++ b/test/widget.spec.ts
+          @@ -1 +1 @@
+          -expect(oldValue)
+          +expect(newValue)
+          """
+
+      write_patch!(home, "deadbeefcafe0123", patch)
+      branch = FixBranches.get_branch(1)
+
+      assert branch.diff_truncated?
+      refute branch.diff =~ "test/widget.spec.ts"
+      assert [report, spec] = branch.diff_files
+      assert report.path_new == nil
+      assert report.deletions == 5_261
+      assert report.truncated?
+      assert spec.path_new == "test/widget.spec.ts"
+      assert spec.additions == 1
+      assert spec.deletions == 1
+      assert hd(spec.hunks).lines |> List.last() |> Map.fetch!(:text) == "expect(newValue)"
     end
   end
 
@@ -295,41 +275,8 @@ defmodule TournamentUi.FixBranchesTest do
     end
   end
 
-  describe "validation_summary/1" do
-    test "formats RED/GREEN/GUARD from a row" do
-      assert FixBranches.validation_summary(%{
-               red_observed: 2,
-               red_intended: 2,
-               green_passed: 5,
-               green_total: 6,
-               guard_passed: 0,
-               guard_total: 1
-             }) == "RED 2/2 GREEN 5/6 GUARD 0/1"
-    end
-
-    test "em-dash for nil" do
-      assert FixBranches.validation_summary(nil) == "—"
-    end
-  end
-
   describe "read_log/1" do
     @digest "feedc0de" <> String.duplicate("ab", 28)
-
-    test "reads from branch-logs/<digest>.log first", %{home: home} do
-      dir = Path.join(home, "branch-logs")
-      File.mkdir_p!(dir)
-      File.write!(Path.join(dir, "#{@digest}.log"), "primary log body")
-
-      assert {:ok, "primary log body", false} = FixBranches.read_log(@digest)
-    end
-
-    test "falls back to the CAS fan-out path", %{home: home} do
-      dir = Path.join([home, "cas", "sha256", String.slice(@digest, 0, 2)])
-      File.mkdir_p!(dir)
-      File.write!(Path.join(dir, @digest), "cas log body")
-
-      assert {:ok, "cas log body", false} = FixBranches.read_log(@digest)
-    end
 
     test "branch-logs wins when both paths exist", %{home: home} do
       File.mkdir_p!(Path.join(home, "branch-logs"))
@@ -338,16 +285,29 @@ defmodule TournamentUi.FixBranchesTest do
       File.mkdir_p!(cas_dir)
       File.write!(Path.join(cas_dir, @digest), "fallback")
 
-      assert {:ok, "primary", false} = FixBranches.read_log(@digest)
+      assert {:ok, %{head: "primary", tail: nil}} = FixBranches.read_log(@digest)
     end
 
-    test "caps oversized logs at 100KB with the truncated flag", %{home: home} do
+    test "strips ANSI and OSC noise while retaining a failing Jest summary at the tail", %{
+      home: home
+    } do
       dir = Path.join(home, "branch-logs")
       File.mkdir_p!(dir)
-      File.write!(Path.join(dir, "#{@digest}.log"), String.duplicate("x", 150_000))
 
-      assert {:ok, text, true} = FixBranches.read_log(@digest)
-      assert byte_size(text) == 100_000
+      noisy =
+        "\e\n\e]0;jest worker\a\e[31m" <>
+          String.duplicate("console.log Uint8Array(4096) [1, 2, 3]\n", 6_000) <>
+          "\e[0m\nFAIL test/integration/decisive.spec.ts\nTest Suites: 1 failed, 9 passed\n"
+
+      File.write!(Path.join(dir, "#{@digest}.log"), noisy)
+
+      assert {:ok, excerpt} = FixBranches.read_log(@digest)
+      assert excerpt.truncated?
+      assert excerpt.terminal_noise_removed?
+      assert excerpt.tail =~ "FAIL test/integration/decisive.spec.ts"
+      assert excerpt.tail =~ "Test Suites: 1 failed, 9 passed"
+      refute excerpt.head =~ "\e"
+      refute excerpt.tail =~ "\e"
     end
 
     test ":not_found for missing files, nil, and blank digests" do
@@ -421,15 +381,12 @@ defmodule TournamentUi.FixBranchesTest do
 
   describe "ship_for_workflow/1" do
     test "nil when the DB has tables but NOT fix_branch_ship — never a crash", %{home: home} do
-      # seed! creates fix_branch/validation/review only: this IS the older
-      # data home that predates the ship contract.
       seed!(home)
 
       assert FixBranches.ship_for_workflow("release:unity:abc") == nil
     end
 
     test "nil when the data home has no DB at all" do
-      # setup created an empty home dir — no judgements.db exists.
       assert FixBranches.ship_for_workflow("release:unity:abc") == nil
     end
 

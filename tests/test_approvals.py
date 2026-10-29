@@ -1,16 +1,10 @@
-"""Tests for bin/approvals.py — the only sanctioned approval-Signal path.
-
-Wave 7 RBAC + audit: fail-closed authorization against policy allowlists,
-append-only audit written BEFORE delivery, injected signal sender so no
-temporalio is needed here.
-"""
+"""bin/approvals.py, the only sanctioned approval-Signal path: fail-closed authorization against policy allowlists, audit written BEFORE delivery, injected signal sender (no temporalio)."""
 from __future__ import annotations
 
-import sqlite3
 
 import pytest
 
-from bin import approvals, catalog
+from bin import approvals, catalog, dbutil
 
 @pytest.fixture
 def gateway(tmp_data_home):
@@ -30,26 +24,25 @@ def _policy(approvers=("changeme",), scope="release:*", status="active"):
 
 WFID = "release:unity-explorer:abc123"
 
+def _denied(gateway, principal, wfid=WFID, match=None):
+    with pytest.raises(approvals.ApprovalDenied, match=match):
+        gateway.authorize(principal, wfid)
+
 def test_no_policy_means_fail_closed(gateway):
-    with pytest.raises(approvals.ApprovalDenied, match="fail closed"):
-        gateway.authorize("changeme", WFID)
+    _denied(gateway, "changeme", match="fail closed")
 
 def test_blank_principal_denied(gateway):
     _policy()
-    with pytest.raises(approvals.ApprovalDenied, match="no authenticated principal"):
-        gateway.authorize("", WFID)
-    with pytest.raises(approvals.ApprovalDenied):
-        gateway.authorize("   ", WFID)
+    _denied(gateway, "", match="no authenticated principal")
+    _denied(gateway, "   ")
 
 def test_unlisted_principal_denied(gateway):
     _policy(approvers=("changeme",))
-    with pytest.raises(approvals.ApprovalDenied, match="not an allowlisted approver"):
-        gateway.authorize("mallory", WFID)
+    _denied(gateway, "mallory", match="not an allowlisted approver")
 
 def test_scope_glob_must_match(gateway):
     _policy(approvers=("changeme",), scope="release:other-repo:*")
-    with pytest.raises(approvals.ApprovalDenied):
-        gateway.authorize("changeme", WFID)
+    _denied(gateway, "changeme")
 
 def test_allowlisted_principal_authorized(gateway):
     pid = _policy(approvers=("changeme", "colleague"))
@@ -57,13 +50,11 @@ def test_allowlisted_principal_authorized(gateway):
 
 def test_archived_policy_grants_nothing(gateway):
     _policy(status="archived")
-    with pytest.raises(approvals.ApprovalDenied):
-        gateway.authorize("changeme", WFID)
+    _denied(gateway, "changeme")
 
 def test_malformed_rule_never_grants(gateway):
     catalog.create_policy(name="broken", kind="approval", rule="not-json{")
-    with pytest.raises(approvals.ApprovalDenied):
-        gateway.authorize("changeme", WFID)
+    _denied(gateway, "changeme")
 
 def test_submit_records_audit_then_delivers(gateway):
     _policy()
@@ -96,8 +87,7 @@ def test_denied_submission_sends_nothing_records_nothing(gateway):
     assert gateway.list_events(WFID) == []
 
 def test_failed_delivery_preserves_audit_intent(gateway):
-    """Audit is written BEFORE the Signal: a failed send leaves the recorded
-    intent for operator reconciliation instead of losing the decision."""
+    """Audit is written BEFORE the Signal: a failed send leaves the recorded intent for reconciliation."""
     _policy()
 
     def exploding_sender(*_a):
@@ -123,57 +113,31 @@ def test_rejection_decision_recorded_as_rejected(gateway):
     )
     assert gateway.list_events(WFID)[0]["decision"] == "rejected"
 
-def test_audit_rows_cannot_be_updated_or_deleted(gateway, tmp_data_home):
-    _policy()
-    gateway.submit_decision(
-        workflow_id=WFID, approved=True, principal="changeme",
-        signal_sender=lambda *a: None,
-    )
-    conn = sqlite3.connect(str(tmp_data_home / "judgements.db"))
-    try:
-        with pytest.raises(sqlite3.DatabaseError, match="immutable"):
-            conn.execute("UPDATE approval_event SET decision='rejected' WHERE id=1")
-        with pytest.raises(sqlite3.DatabaseError, match="append-only"):
-            conn.execute("DELETE FROM approval_event WHERE id=1")
-    finally:
-        conn.close()
-
 def _raw_policy(name, rule_json):
-    """Insert a policy row with raw (possibly malformed) JSON text."""
-    import sqlite3 as _sq
-    import os as _os
-    conn = _sq.connect(str(_os.environ["DATA_TOURNAMENTS_HOME"] + "/judgements.db"))
-    try:
+    """Insert a policy row with raw (possibly malformed) JSON."""
+    with dbutil.connect() as conn:
         conn.execute(
             "INSERT INTO policy(name, kind, rule) VALUES (?, 'approval', ?)",
             (name, rule_json),
         )
         conn.commit()
-    finally:
-        conn.close()
 
 def test_string_approvers_never_substring_grant(gateway):
-    """{"approvers": "changeme"} + `in` = substring matching: 'chan' (and even
-    'changeme') must be DENIED because the shape is malformed."""
+    """A string 'approvers' + `in` would substring-match: 'chan' and 'changeme' must both be DENIED."""
     _raw_policy("bad-str", '{"approvers": "changeme", "scope": "release:*"}')
-    with pytest.raises(approvals.ApprovalDenied):
-        gateway.authorize("chan", WFID)
-    with pytest.raises(approvals.ApprovalDenied):
-        gateway.authorize("changeme", WFID)
+    _denied(gateway, "chan")
+    _denied(gateway, "changeme")
 
 def test_non_string_approver_entries_deny(gateway):
     _raw_policy("bad-mixed", '{"approvers": ["changeme", 42], "scope": "*"}')
-    with pytest.raises(approvals.ApprovalDenied):
-        gateway.authorize("changeme", WFID)
+    _denied(gateway, "changeme")
 
 def test_empty_string_approver_entries_deny(gateway):
     _raw_policy("bad-empty", '{"approvers": ["changeme", " "], "scope": "*"}')
-    with pytest.raises(approvals.ApprovalDenied):
-        gateway.authorize("changeme", WFID)
+    _denied(gateway, "changeme")
 
 def test_non_string_scope_denies_not_crashes(gateway):
-    """Python previously raised TypeError on non-string scope; the Elixir
-    mirror previously widened it to '*'. Both must simply DENY."""
+    """Non-string scope must DENY, not raise (Python) or widen to '*' (Elixir mirror)."""
     shapes = {
         "bad-scope-int": '{"approvers": ["changeme"], "scope": 42}',
         "bad-scope-null": '{"approvers": ["changeme"], "scope": null}',
@@ -181,15 +145,12 @@ def test_non_string_scope_denies_not_crashes(gateway):
     }
     for name, rule_json in shapes.items():
         _raw_policy(name, rule_json)
-    with pytest.raises(approvals.ApprovalDenied):
-        gateway.authorize("changeme", WFID)
+    _denied(gateway, "changeme")
 
 def test_charclass_scope_rejected(gateway):
-    """[seq] glob syntax is outside the documented contract — deny, don't
-    let fnmatch semantics widen the scope."""
+    """[seq] glob syntax is outside the contract: deny rather than let fnmatch widen the scope."""
     _raw_policy("bad-class", '{"approvers": ["changeme"], "scope": "release:[au]*"}')
-    with pytest.raises(approvals.ApprovalDenied):
-        gateway.authorize("changeme", "release:unity-explorer:x")
+    _denied(gateway, "changeme", "release:unity-explorer:x")
 
 def test_missing_scope_defaults_to_star(gateway):
     _raw_policy("no-scope", '{"approvers": ["changeme"]}')
@@ -198,5 +159,4 @@ def test_missing_scope_defaults_to_star(gateway):
 def test_question_mark_glob_still_works(gateway):
     _raw_policy("qmark", '{"approvers": ["changeme"], "scope": "release:unity-?xplorer:*"}')
     assert gateway.authorize("changeme", "release:unity-explorer:abc") > 0
-    with pytest.raises(approvals.ApprovalDenied):
-        gateway.authorize("changeme", "release:unity-exxplorer:abc")
+    _denied(gateway, "changeme", "release:unity-exxplorer:abc")

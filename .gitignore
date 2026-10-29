@@ -30,6 +30,7 @@ __pycache__/
 # editor
 .vscode/
 .idea/
+.agent-worktrees/
 
 # secrets — never commit
 .env
@@ -47,3 +48,9 @@ corpus/
 .lint-jail-cache/
 scripts/lint/tests/smoke/obj/
 scripts/lint/tests/smoke/bin/
+
+# scratch patches an agent leaves while shipping a transaction
+.transaction-*.patch
+
+# python venv
+/.venv/

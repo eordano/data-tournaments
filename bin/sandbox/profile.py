@@ -1,9 +1,5 @@
-"""Sandbox profiles: reproducible identity + deny-by-default policy.
-
-A profile is a frozen, content-addressed description of WHERE and UNDER WHAT
-RULES a work order may execute. It carries no runtime state and no secret
-values (names only).
-"""
+"""Sandbox profiles: frozen, content-addressed WHERE/UNDER WHAT RULES a work order runs;
+no runtime state, secret names only."""
 from __future__ import annotations
 
 import re
@@ -15,12 +11,7 @@ from bin.landscape.canonical import content_digest
 _SECRET_REF_RE = re.compile(r"^secret://[a-z0-9][a-z0-9\-]*/[a-z0-9][a-z0-9\-_.]*$")
 
 class SecretRef(pydantic.BaseModel):
-    """A named secret, resolved only at the execution boundary.
-
-    ``ref`` looks like ``secret://unity-cloud/api-key``. The value is NEVER
-    part of this model; anything that looks like a literal secret is
-    rejected so a profile cannot smuggle plaintext.
-    """
+    """``secret://unity-cloud/api-key``-style name; literal-looking values are rejected."""
 
     model_config = pydantic.ConfigDict(frozen=True)
 
@@ -65,17 +56,13 @@ class EgressPolicy(pydantic.BaseModel):
         return tuple(sorted(set(v)))
 
     @pydantic.model_validator(mode="after")
-    def _deny_all_means_empty(self) -> "EgressPolicy":
+    def _deny_all_means_empty(self) -> EgressPolicy:
         if self.deny_all and (self.allow_domains or self.allow_cidrs):
             raise ValueError("deny_all=True cannot combine with allowlists")
         return self
 
 class SandboxProfile(pydantic.BaseModel):
-    """Reproducible sandbox identity + resource budget + policy.
-
-    Identity = (flake_ref, repo, base_commit): two runs with the same
-    profile digest see byte-identical inputs.
-    """
+    """Identity = (flake_ref, repo, base_commit): same digest, byte-identical inputs."""
 
     model_config = pydantic.ConfigDict(frozen=True)
 
@@ -99,7 +86,7 @@ class SandboxProfile(pydantic.BaseModel):
         return v
 
     @pydantic.model_validator(mode="after")
-    def _write_needs_pinned_commit(self) -> "SandboxProfile":
+    def _write_needs_pinned_commit(self) -> SandboxProfile:
         if not self.read_only and not self.base_commit:
             raise ValueError("write-capable profiles require base_commit")
         return self

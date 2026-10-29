@@ -1,30 +1,17 @@
 #!/usr/bin/env python3
 """dt-stack — supervise the data-tournaments serving stack.
 
-Components (in start order):
-  temporal   Temporal dev server (skipped when already SERVING)
-  worker     release workflow worker (temporalio venv)
-  ui         Phoenix LiveView UI (mix phx.server via nix develop)
-
-Contract: docs/design/operationalize-v14.md. This is a SUPERVISOR, not a
-pipeline executor — the pipeline registry stays a spec; stages remain
-orchestrated by their own tools. launchd/systemd wiring is the user's
-call: point the unit at `dt_stack.py up` and `dt_stack.py down`.
-
-State lives under $DT_STACK_HOME (default ~/.dt-stack):
-  stack.env   editable config (generated with defaults on first `up`;
-              VAR NAMES only for anything secret-adjacent — no values)
-  home/       persistent DATA_TOURNAMENTS_HOME (unless overridden)
-  run/        pidfiles + logs/
-
-Port honesty: a UI port held by a LIVE foreign process => refuse with
-the pid. Held by a dead/stuck socket (kernel-stuck listener, the :4111
-case) => auto-increment and SAY SO in stack.env + stdout.
+Components in start order: temporal (skipped when already SERVING), worker (temporalio
+venv), ui (mix phx.server via nix develop). Supervisor only
+(docs/design/operationalize-v14.md); wire launchd/systemd at `dt_stack.py up`/`down`.
+State under $DT_STACK_HOME (default ~/.dt-stack): stack.env (generated on first `up`;
+VAR NAMES only for secrets), home/ (DATA_TOURNAMENTS_HOME unless overridden), run/
+(pidfiles, logs/). A UI port held by a LIVE process refuses with the pid; a dead/stuck
+listener (the :4111 case) auto-increments and says so in stack.env + stdout.
 """
 
 from __future__ import annotations
 
-import argparse
 import json
 import os
 import signal
@@ -34,6 +21,8 @@ import sys
 import time
 import urllib.request
 from pathlib import Path
+
+from bin.cliutil import subcommands
 
 REPO = Path(__file__).resolve().parent.parent
 STACK_HOME = Path(os.environ.get("DT_STACK_HOME", REPO / ".dt-stack"))
@@ -96,8 +85,6 @@ def pid_alive(pid) -> bool:
     try:
         os.kill(pid, 0)
         return True
-    except ProcessLookupError:
-        return False
     except PermissionError:
         return True
     except OSError:
@@ -192,6 +179,10 @@ def up(cfg: dict) -> int:
 
     if worker_healthy(cfg):
         print("worker: already running — skipped")
+    elif not Path(cfg["PYTHON"]).exists():
+        print(f"worker: SKIPPED — PYTHON={cfg['PYTHON']} does not exist on this "
+              f"host (edit PYTHON in {ENV_FILE}); ui still starts")
+        rc |= 1
     else:
         env = base_env(cfg)
         env["PYTHONPATH"] = f"{REPO}:{cfg['NIX_SITE_PACKAGES']}"
@@ -252,6 +243,12 @@ def status(cfg: dict) -> int:
     (RUN / "status.json").write_text(json.dumps(rows, indent=2))
     return 0 if all(r["healthy"] for r in rows) else 1
 
+def _signal(pid: int, sig: int) -> None:
+    try:
+        os.killpg(os.getpgid(pid), sig)
+    except OSError:
+        os.kill(pid, sig)
+
 def down(cfg: dict) -> int:
     for name in reversed(COMPONENTS):
         pid = read_pid(name)
@@ -259,18 +256,12 @@ def down(cfg: dict) -> int:
             print(f"{name}: not running")
             pidfile(name).unlink(missing_ok=True)
             continue
-        try:
-            os.killpg(os.getpgid(pid), signal.SIGTERM)
-        except OSError:
-            os.kill(pid, signal.SIGTERM)
+        _signal(pid, signal.SIGTERM)
         deadline = time.time() + 15
         while pid_alive(pid) and time.time() < deadline:
             time.sleep(1)
         if pid_alive(pid):
-            try:
-                os.killpg(os.getpgid(pid), signal.SIGKILL)
-            except OSError:
-                os.kill(pid, signal.SIGKILL)
+            _signal(pid, signal.SIGKILL)
             print(f"{name}: SIGKILL after grace")
         else:
             print(f"{name}: stopped")
@@ -283,29 +274,20 @@ def logs(cfg: dict, component: str, lines: int) -> int:
         print(f"no log for {component} at {path}")
         return 1
     print(f"── {path} (last {lines} lines) ──")
-    content = path.read_text(errors="replace").splitlines()
-    for line in content[-lines:]:
+    for line in path.read_text(errors="replace").splitlines()[-lines:]:
         print(line)
     return 0
 
 def main(argv=None) -> int:
-    p = argparse.ArgumentParser(prog="dt_stack.py", description=__doc__.splitlines()[0])
-    sub = p.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("up")
-    sub.add_parser("status")
-    sub.add_parser("down")
-    sp = sub.add_parser("logs")
-    sp.add_argument("component", choices=COMPONENTS)
-    sp.add_argument("-n", "--lines", type=int, default=60)
-    args = p.parse_args(argv)
+    args = subcommands(__doc__.splitlines()[0], [
+        ("up", ()), ("status", ()), ("down", ()),
+        ("logs", [("component", {"choices": COMPONENTS}),
+                  lambda sp: sp.add_argument("-n", "--lines", type=int, default=60)]),
+    ], prog="dt_stack.py").parse_args(argv)
     cfg = load_env()
-    if args.cmd == "up":
-        return up(cfg)
-    if args.cmd == "status":
-        return status(cfg)
-    if args.cmd == "down":
-        return down(cfg)
-    return logs(cfg, args.component, args.lines)
+    if args.cmd == "logs":
+        return logs(cfg, args.component, args.lines)
+    return {"up": up, "status": status, "down": down}[args.cmd](cfg)
 
 if __name__ == "__main__":
     sys.exit(main())

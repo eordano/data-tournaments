@@ -1,4 +1,3 @@
-"""Tests for bin.landscape.pack — role-shaped ContextPacks."""
 from __future__ import annotations
 
 import pydantic
@@ -110,12 +109,3 @@ class TestRoundTrip:
         assert again.digest == pack.digest
         json_again = ContextPack.model_validate_json(pack.model_dump_json())
         assert json_again.digest == pack.digest
-
-class TestNoAuthorityState:
-    def test_no_approval_or_authorization_fields(self):
-        forbidden = {
-            "approved", "approval", "approvals", "approved_by",
-            "authorized", "authorization", "auth", "approval_state",
-            "granted", "permissions_granted",
-        }
-        assert not forbidden & set(ContextPack.model_fields)

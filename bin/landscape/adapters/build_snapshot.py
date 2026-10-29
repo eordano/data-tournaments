@@ -1,14 +1,8 @@
-"""assemble_snapshot: wire collected EvidenceRefs + RepoSnapshots into a
-frozen, content-addressed LandscapeSnapshot.
-
-Convenience only — no new contract logic. Evidence ordering / dedup is done
-by LandscapeSnapshot's own validator; repos are re-wrapped into
-FrozenRepoSnapshot so mutable RepoSnapshots from bin.workorder can be passed
-directly.
-"""
+"""assemble_snapshot: EvidenceRefs + RepoSnapshots -> frozen LandscapeSnapshot (mutable
+RepoSnapshots are re-wrapped as FrozenRepoSnapshot)."""
 from __future__ import annotations
 
-from typing import Iterable, Optional
+from collections.abc import Iterable
 
 from bin.landscape.adapters._text import now_iso
 from bin.landscape.evidence import EvidenceRef
@@ -21,13 +15,9 @@ def assemble_snapshot(
     collected: list[EvidenceRef],
     repos: Iterable[RepoSnapshot] = (),
     *,
-    created_at: Optional[str] = None,
+    created_at: str | None = None,
 ) -> LandscapeSnapshot:
-    """Build a LandscapeSnapshot from adapter output.
-
-    ``created_at`` defaults to now (UTC ISO-8601); pass an explicit value for
-    reproducible digests across runs.
-    """
+    """``created_at`` defaults to now; pass it explicitly for reproducible digests."""
     frozen_repos = tuple(
         repo
         if isinstance(repo, FrozenRepoSnapshot)

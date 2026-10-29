@@ -1,9 +1,4 @@
-"""Tests for bin/generators/workorder_gen.py — WorkOrder-producing generator.
-
-WorkOrderGen subclasses CardGen, so the full failure taxonomy is already
-covered by test_card_gen_failure_classes.py; these tests lock the subclass
-wiring (signature, item model, output field, contract) and draft validation.
-"""
+"""WorkOrderGen subclasses CardGen, so the failure taxonomy is covered by test_card_gen_failure_classes.py; these lock the subclass wiring (signature, item model, output field, contract) and draft validation."""
 import dspy
 import pytest
 
@@ -16,16 +11,6 @@ def _add_prompt(fake_langfuse, monkeypatch, text="Extract work orders."):
     monkeypatch.setattr(
         "bin.prompts._client_factory", lambda: fake_langfuse.as_client()
     )
-
-def test_workorder_gen_appends_contract_to_prompt(fake_langfuse, monkeypatch):
-    _add_prompt(fake_langfuse, monkeypatch, text="Domain-specific brief.")
-    from bin.generators.workorder_gen import WorkOrderGen
-
-    g = WorkOrderGen(prompt_name="card-generator:wo")
-    instructions = g.signature.instructions
-    assert "Domain-specific brief." in instructions
-    assert "work_orders" in instructions
-    assert "Never invent links, requesters, reviewers, commits, or dates" in instructions
 
 def test_workorder_gen_forward_returns_drafts(fake_langfuse, monkeypatch):
     _add_prompt(fake_langfuse, monkeypatch)

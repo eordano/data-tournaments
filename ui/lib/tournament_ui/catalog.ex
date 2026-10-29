@@ -1,21 +1,17 @@
 defmodule TournamentUi.Catalog do
   @moduledoc """
-  Read-only Elixir adapter over the project-landscape catalog tables in the
-  fabric SQLite DB (`project`, `component`, `source`, `evidence_ref`,
-  `landscape_snapshot`, `context_pack`).
-
-  ADR 0001 §2: Python (`bin/catalog.py`) owns the schema and all writes;
-  Elixir reads only and never executes DDL. Older fabric DBs may predate the
-  catalog tables entirely — every reader here treats "no such table" as
-  empty results, never a crash.
-
-  `evidence_ref.body` holds the canonical JSON of the EvidenceRef (or NULL
-  when the payload lives in the filesystem CAS); `get_evidence/1` parses the
-  inline body to surface `excerpt` and `browsable_url` for the UI, falling
-  back to the `summary` column when the body is not inline.
+  Read-only adapter over `project`, `component`, `source`, `evidence_ref`, `landscape_snapshot`,
+  `context_pack` (bin/catalog.py owns schema and writes; missing tables read as empty).
+  `get_evidence/1` parses the inline `evidence_ref.body` JSON for `excerpt`/`browsable_url`,
+  falling back to `summary` when the body lives in the CAS.
   """
 
-  alias Exqlite.Sqlite3
+  alias TournamentUi.Db
+
+  @doc "Run `bin/catalog.py` (CATALOG_CLI_CMD overrides) from the repo root; `{output, status}`."
+  def cli(args),
+    do:
+      TournamentUi.Paths.run(System.get_env("CATALOG_CLI_CMD") || "python3 bin/catalog.py", args)
 
   @doc "Active projects with component/source/snapshot counts, newest first."
   def list_projects do
@@ -84,15 +80,7 @@ defmodule TournamentUi.Catalog do
     WHERE project_id = ? AND status = 'active' ORDER BY name
     """
 
-    case query(sql, [project_id]) do
-      {:ok, rows} ->
-        Enum.map(rows, fn [name, kind, status, updated_at] ->
-          %{name: name, kind: kind, status: status, updated_at: updated_at}
-        end)
-
-      _ ->
-        []
-    end
+    Db.rows(query(sql, [project_id]), ~w(name kind status updated_at)a)
   end
 
   defp sources(project_id) do
@@ -156,15 +144,7 @@ defmodule TournamentUi.Catalog do
     WHERE snapshot_digest = ? ORDER BY role
     """
 
-    case query(sql, [snapshot_digest]) do
-      {:ok, rows} ->
-        Enum.map(rows, fn [digest, role, schema_version, created_at] ->
-          %{digest: digest, role: role, schema_version: schema_version, created_at: created_at}
-        end)
-
-      _ ->
-        []
-    end
+    Db.rows(query(sql, [snapshot_digest]), ~w(digest role schema_version created_at)a)
   end
 
   @doc """
@@ -213,40 +193,5 @@ defmodule TournamentUi.Catalog do
 
   defp parse_json(_), do: %{}
 
-  defp db_path do
-    home = System.get_env("DATA_TOURNAMENTS_HOME") || "/tmp/data-tournaments"
-    Path.join(home, "judgements.db")
-  end
-
-  # Same shape as TournamentUi.Domains.query/2 (the mandated read pattern),
-  # plus busy_timeout so a concurrent Python write transaction surfaces as a
-  # short wait instead of SQLITE_BUSY. Missing tables raise inside `prepare`,
-  # get caught here, and callers translate the error tuple to empty results.
-  defp query(sql, params) do
-    if not File.exists?(db_path()) do
-      {:error, :no_db}
-    else
-      {:ok, conn} = Sqlite3.open(db_path(), mode: :readonly)
-
-      try do
-        :ok = Sqlite3.execute(conn, "PRAGMA busy_timeout = 5000")
-        {:ok, stmt} = Sqlite3.prepare(conn, sql)
-        :ok = Sqlite3.bind(stmt, params)
-        rows = collect(conn, stmt, [])
-        Sqlite3.release(conn, stmt)
-        {:ok, Enum.reverse(rows)}
-      catch
-        kind, value -> {:error, {kind, value}}
-      after
-        Sqlite3.close(conn)
-      end
-    end
-  end
-
-  defp collect(conn, stmt, acc) do
-    case Sqlite3.step(conn, stmt) do
-      {:row, row} -> collect(conn, stmt, [row | acc])
-      :done -> acc
-    end
-  end
+  defp query(sql, params), do: Db.query(sql, params)
 end

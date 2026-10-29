@@ -27,6 +27,18 @@ CREATE TABLE IF NOT EXISTS job_configuration (
 );
 CREATE INDEX IF NOT EXISTS idx_job_config_active
   ON job_configuration(status, rater_type);
+CREATE TRIGGER IF NOT EXISTS job_configuration_config_immutable
+  BEFORE UPDATE OF template_id, rater_type, rater_config, sampling,
+                   blocked_at, block_reason, created_at
+  ON job_configuration
+  BEGIN SELECT RAISE(ABORT, 'job configuration content is immutable'); END;
+CREATE TRIGGER IF NOT EXISTS job_configuration_lifecycle_forward
+  BEFORE UPDATE OF status ON job_configuration
+  WHEN OLD.status != 'active' OR NEW.status != 'archived'
+  BEGIN SELECT RAISE(ABORT, 'job configuration lifecycle is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS job_configuration_no_delete
+  BEFORE DELETE ON job_configuration
+  BEGIN SELECT RAISE(ABORT, 'job configurations are append-only'); END;
 
 CREATE TABLE IF NOT EXISTS pending_judgement (
   id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -48,6 +60,24 @@ CREATE INDEX IF NOT EXISTS idx_pending_status
   ON pending_judgement(status, config_id);
 CREATE INDEX IF NOT EXISTS idx_pending_trace
   ON pending_judgement(tournament_db_path, match_id);
+
+CREATE TABLE IF NOT EXISTS pending_judgement_requeue (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  old_pending_id  INTEGER NOT NULL UNIQUE REFERENCES pending_judgement(id),
+  new_pending_id  INTEGER NOT NULL REFERENCES pending_judgement(id),
+  old_config_id   INTEGER NOT NULL REFERENCES job_configuration(id),
+  new_config_id   INTEGER NOT NULL REFERENCES job_configuration(id),
+  reason          TEXT NOT NULL,
+  created_at      TEXT NOT NULL DEFAULT (datetime('now')),
+  CHECK (old_pending_id != new_pending_id),
+  CHECK (old_config_id != new_config_id)
+);
+CREATE TRIGGER IF NOT EXISTS pending_judgement_requeue_immutable
+  BEFORE UPDATE ON pending_judgement_requeue
+  BEGIN SELECT RAISE(ABORT, 'pending judgement requeues are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS pending_judgement_requeue_no_delete
+  BEFORE DELETE ON pending_judgement_requeue
+  BEGIN SELECT RAISE(ABORT, 'pending judgement requeues are append-only'); END;
 
 CREATE TABLE IF NOT EXISTS score (
   id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -141,6 +171,18 @@ CREATE TABLE IF NOT EXISTS skill (
   created_at   TEXT NOT NULL DEFAULT (datetime('now')),
   UNIQUE(name, version)
 );
+
+CREATE TABLE IF NOT EXISTS operator_notice (
+  name         TEXT PRIMARY KEY,
+  detail       TEXT NOT NULL,
+  created_at   TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TRIGGER IF NOT EXISTS operator_notice_immutable
+  BEFORE UPDATE ON operator_notice
+  BEGIN SELECT RAISE(ABORT, 'operator_notice rows are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS operator_notice_no_delete
+  BEFORE DELETE ON operator_notice
+  BEGIN SELECT RAISE(ABORT, 'operator_notice rows are append-only'); END;
 
 CREATE TABLE IF NOT EXISTS environment (
   id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -256,6 +298,8 @@ CREATE TABLE IF NOT EXISTS approval_event (
   temporal_workflow_id TEXT NOT NULL,
   decision             TEXT NOT NULL,
   approver             TEXT NOT NULL,
+  identity_source      TEXT NOT NULL DEFAULT 'legacy:unrecorded'
+                       CHECK (length(trim(identity_source)) BETWEEN 1 AND 256),
   reason               TEXT NOT NULL DEFAULT '',
   policy_id            INTEGER REFERENCES policy(id),
   created_at           TEXT NOT NULL DEFAULT (datetime('now'))
@@ -284,6 +328,23 @@ CREATE TABLE IF NOT EXISTS campaign (
   created_at   TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_campaign_project ON campaign(project_id);
+
+CREATE TABLE IF NOT EXISTS campaign_domain_link (
+  campaign_id     INTEGER PRIMARY KEY REFERENCES campaign(id),
+  domain_id       INTEGER NOT NULL UNIQUE REFERENCES domain(id),
+  created_by      TEXT NOT NULL CHECK (length(trim(created_by)) > 0),
+  identity_source TEXT NOT NULL CHECK (length(trim(identity_source)) > 0),
+  source          TEXT NOT NULL CHECK (length(trim(source)) > 0),
+  created_at      TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_campaign_domain_link_domain
+  ON campaign_domain_link(domain_id);
+CREATE TRIGGER IF NOT EXISTS campaign_domain_link_immutable
+  BEFORE UPDATE ON campaign_domain_link
+  BEGIN SELECT RAISE(ABORT, 'campaign domain links are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS campaign_domain_link_no_delete
+  BEFORE DELETE ON campaign_domain_link
+  BEGIN SELECT RAISE(ABORT, 'campaign domain links are append-only'); END;
 
 CREATE TABLE IF NOT EXISTS sweep_round (
   id             INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -400,6 +461,407 @@ CREATE TRIGGER IF NOT EXISTS validation_ledger_no_delete
   BEFORE DELETE ON validation_ledger
   BEGIN SELECT RAISE(ABORT, 'validation_ledger rows are append-only'); END;
 
+-- Python-owned campaign execution loop.  These rows deliberately live next
+-- to the older finding/review ledger without replacing it: campaign/finding
+-- remains the intake model, while campaign_loop_* records what happened once
+-- a ranked work order became an executable lane contract.
+CREATE TABLE IF NOT EXISTS campaign_loop_lane (
+  id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+  campaign_id           INTEGER NOT NULL REFERENCES campaign(id),
+  finding_id            INTEGER REFERENCES finding(id),
+  lane_key              TEXT NOT NULL,
+  title                 TEXT NOT NULL DEFAULT '',
+  assignee              TEXT NOT NULL DEFAULT '',
+  status                TEXT NOT NULL DEFAULT 'queued' CHECK (status IN (
+                          'queued','working','gating','review','repair',
+                          'ready_for_union','exhausted','excluded','shipped')),
+  max_review_rounds     INTEGER NOT NULL DEFAULT 3 CHECK (max_review_rounds > 0),
+  current_round         INTEGER NOT NULL DEFAULT 1 CHECK (current_round > 0),
+  standing_points       INTEGER NOT NULL DEFAULT 0 CHECK (standing_points >= 0),
+  standing_played       INTEGER NOT NULL DEFAULT 0 CHECK (standing_played >= 0),
+  standing_rank         INTEGER NOT NULL DEFAULT 0 CHECK (standing_rank >= 0),
+  source_pin            TEXT NOT NULL,
+  current_content_digest TEXT NOT NULL DEFAULT '',
+  created_at            TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at            TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(campaign_id, lane_key)
+);
+CREATE INDEX IF NOT EXISTS idx_campaign_loop_lane_campaign
+  ON campaign_loop_lane(campaign_id, status);
+CREATE INDEX IF NOT EXISTS idx_campaign_loop_lane_assignee
+  ON campaign_loop_lane(campaign_id, assignee);
+
+CREATE TABLE IF NOT EXISTS campaign_loop_work_order (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  lane_id         INTEGER NOT NULL REFERENCES campaign_loop_lane(id),
+  revision        INTEGER NOT NULL CHECK (revision > 0),
+  schema_version  INTEGER NOT NULL DEFAULT 1,
+  work_order_json TEXT NOT NULL,
+  lane_contract   TEXT NOT NULL,
+  contract_digest TEXT NOT NULL,
+  content_digest  TEXT NOT NULL,
+  created_by      TEXT NOT NULL,
+  provenance_json TEXT NOT NULL CHECK (length(trim(provenance_json)) > 2),
+  created_at      TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(lane_id, revision)
+);
+CREATE INDEX IF NOT EXISTS idx_campaign_loop_work_order_lane
+  ON campaign_loop_work_order(lane_id, revision);
+CREATE TRIGGER IF NOT EXISTS campaign_loop_work_order_immutable
+  BEFORE UPDATE ON campaign_loop_work_order
+  BEGIN SELECT RAISE(ABORT, 'campaign loop work orders are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS campaign_loop_work_order_no_delete
+  BEFORE DELETE ON campaign_loop_work_order
+  BEGIN SELECT RAISE(ABORT, 'campaign loop work orders are append-only'); END;
+
+CREATE TABLE IF NOT EXISTS campaign_loop_gate_spec (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  campaign_id INTEGER NOT NULL REFERENCES campaign(id),
+  ordinal     INTEGER NOT NULL CHECK (ordinal > 0),
+  name        TEXT NOT NULL,
+  gate_kind   TEXT NOT NULL CHECK (gate_kind IN ('deterministic','llm')),
+  required    INTEGER NOT NULL DEFAULT 1 CHECK (required IN (0,1)),
+  command     TEXT NOT NULL DEFAULT '',
+  config_json TEXT NOT NULL DEFAULT '{}',
+  UNIQUE(campaign_id, ordinal),
+  UNIQUE(campaign_id, name)
+);
+CREATE INDEX IF NOT EXISTS idx_campaign_loop_gate_spec_campaign
+  ON campaign_loop_gate_spec(campaign_id, ordinal);
+CREATE TRIGGER IF NOT EXISTS campaign_loop_gate_spec_order_insert
+  BEFORE INSERT ON campaign_loop_gate_spec
+  WHEN (NEW.gate_kind = 'deterministic' AND EXISTS (
+          SELECT 1 FROM campaign_loop_gate_spec
+          WHERE campaign_id=NEW.campaign_id AND gate_kind='llm'
+            AND ordinal < NEW.ordinal
+        ))
+    OR (NEW.gate_kind = 'llm' AND EXISTS (
+          SELECT 1 FROM campaign_loop_gate_spec
+          WHERE campaign_id=NEW.campaign_id AND gate_kind='deterministic'
+            AND ordinal > NEW.ordinal
+        ))
+  BEGIN SELECT RAISE(ABORT, 'deterministic gates must precede LLM gates'); END;
+CREATE TRIGGER IF NOT EXISTS campaign_loop_gate_spec_immutable
+  BEFORE UPDATE ON campaign_loop_gate_spec
+  BEGIN SELECT RAISE(ABORT, 'campaign loop gate specs are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS campaign_loop_gate_spec_no_delete
+  BEFORE DELETE ON campaign_loop_gate_spec
+  BEGIN SELECT RAISE(ABORT, 'campaign loop gate specs are append-only'); END;
+
+CREATE TABLE IF NOT EXISTS campaign_loop_gate_run (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  lane_id         INTEGER NOT NULL REFERENCES campaign_loop_lane(id),
+  work_order_id   INTEGER NOT NULL REFERENCES campaign_loop_work_order(id),
+  round_no        INTEGER NOT NULL CHECK (round_no > 0),
+  ordinal         INTEGER NOT NULL CHECK (ordinal > 0),
+  gate_name       TEXT NOT NULL,
+  gate_kind       TEXT NOT NULL CHECK (gate_kind IN ('deterministic','llm')),
+  verdict         TEXT NOT NULL CHECK (verdict IN ('PASS','FAIL')),
+  output_json     TEXT NOT NULL DEFAULT '{}',
+  provenance_json TEXT NOT NULL CHECK (length(trim(provenance_json)) > 2),
+  created_at      TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(lane_id, work_order_id, ordinal)
+);
+CREATE INDEX IF NOT EXISTS idx_campaign_loop_gate_run_lane
+  ON campaign_loop_gate_run(lane_id, work_order_id, ordinal);
+CREATE TRIGGER IF NOT EXISTS campaign_loop_gate_run_immutable
+  BEFORE UPDATE ON campaign_loop_gate_run
+  BEGIN SELECT RAISE(ABORT, 'campaign loop gate runs are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS campaign_loop_gate_run_no_delete
+  BEFORE DELETE ON campaign_loop_gate_run
+  BEGIN SELECT RAISE(ABORT, 'campaign loop gate runs are append-only'); END;
+
+CREATE TABLE IF NOT EXISTS campaign_loop_evaluation (
+  id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+  lane_id              INTEGER NOT NULL REFERENCES campaign_loop_lane(id),
+  work_order_id        INTEGER NOT NULL REFERENCES campaign_loop_work_order(id),
+  round_no             INTEGER NOT NULL CHECK (round_no > 0),
+  reviewer             TEXT NOT NULL,
+  role                 TEXT NOT NULL CHECK (role IN ('reviewer','synthesis')),
+  verdict              TEXT NOT NULL CHECK (verdict IN ('PASS','FAIL')),
+  blockers_json        TEXT NOT NULL DEFAULT '[]',
+  rubric_name          TEXT NOT NULL,
+  rubric_digest        TEXT NOT NULL,
+  parent_evaluation_id INTEGER REFERENCES campaign_loop_evaluation(id),
+  provenance_json      TEXT NOT NULL CHECK (
+                         json_valid(provenance_json)
+                         AND length(trim(COALESCE(
+                               json_extract(provenance_json, '$.actor'), ''))) > 0
+                         AND length(trim(COALESCE(
+                               json_extract(provenance_json, '$.source'), ''))) > 0
+                         AND length(trim(COALESCE(
+                               json_extract(provenance_json, '$.identity_source'), ''))) > 0
+                       ),
+  created_at           TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_campaign_loop_evaluation_lane
+  ON campaign_loop_evaluation(lane_id, work_order_id, role, id);
+CREATE TRIGGER IF NOT EXISTS campaign_loop_evaluation_provenance_insert
+  BEFORE INSERT ON campaign_loop_evaluation
+  WHEN NOT json_valid(NEW.provenance_json)
+    OR length(trim(COALESCE(
+         json_extract(NEW.provenance_json, '$.actor'), ''))) = 0
+    OR length(trim(COALESCE(
+         json_extract(NEW.provenance_json, '$.source'), ''))) = 0
+    OR length(trim(COALESCE(
+         json_extract(NEW.provenance_json, '$.identity_source'), ''))) = 0
+  BEGIN SELECT RAISE(ABORT, 'evaluation provenance requires actor, source, and identity_source'); END;
+CREATE TRIGGER IF NOT EXISTS campaign_loop_evaluation_immutable
+  BEFORE UPDATE ON campaign_loop_evaluation
+  BEGIN SELECT RAISE(ABORT, 'campaign loop evaluations are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS campaign_loop_evaluation_no_delete
+  BEFORE DELETE ON campaign_loop_evaluation
+  BEGIN SELECT RAISE(ABORT, 'campaign loop evaluations are append-only'); END;
+
+CREATE TABLE IF NOT EXISTS campaign_loop_validation_stamp (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  lane_id         INTEGER NOT NULL REFERENCES campaign_loop_lane(id),
+  work_order_id   INTEGER NOT NULL REFERENCES campaign_loop_work_order(id),
+  content_digest  TEXT NOT NULL,
+  validated_by    TEXT NOT NULL,
+  provenance_json TEXT NOT NULL CHECK (length(trim(provenance_json)) > 2),
+  created_at      TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_campaign_loop_validation_stamp_lane
+  ON campaign_loop_validation_stamp(lane_id, id);
+CREATE TRIGGER IF NOT EXISTS campaign_loop_validation_stamp_immutable
+  BEFORE UPDATE ON campaign_loop_validation_stamp
+  BEGIN SELECT RAISE(ABORT, 'campaign loop validation stamps are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS campaign_loop_validation_stamp_no_delete
+  BEFORE DELETE ON campaign_loop_validation_stamp
+  BEGIN SELECT RAISE(ABORT, 'campaign loop validation stamps are append-only'); END;
+
+CREATE TABLE IF NOT EXISTS campaign_loop_union (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  campaign_id     INTEGER NOT NULL REFERENCES campaign(id),
+  revision        INTEGER NOT NULL CHECK (revision > 0),
+  status          TEXT NOT NULL DEFAULT 'gating' CHECK (status IN ('gating','ready','shipped')),
+  content_digest  TEXT NOT NULL,
+  members_json    TEXT NOT NULL,
+  created_by      TEXT NOT NULL,
+  provenance_json TEXT NOT NULL CHECK (length(trim(provenance_json)) > 2),
+  created_at      TEXT NOT NULL DEFAULT (datetime('now')),
+  shipped_at      TEXT,
+  UNIQUE(campaign_id, revision)
+);
+CREATE INDEX IF NOT EXISTS idx_campaign_loop_union_campaign
+  ON campaign_loop_union(campaign_id, revision);
+
+CREATE TABLE IF NOT EXISTS campaign_loop_union_gate_spec (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  campaign_id INTEGER NOT NULL REFERENCES campaign(id),
+  ordinal     INTEGER NOT NULL CHECK (ordinal > 0),
+  name        TEXT NOT NULL,
+  required    INTEGER NOT NULL DEFAULT 1 CHECK (required IN (0,1)),
+  command     TEXT NOT NULL DEFAULT '',
+  config_json TEXT NOT NULL DEFAULT '{}',
+  UNIQUE(campaign_id, ordinal),
+  UNIQUE(campaign_id, name)
+);
+CREATE INDEX IF NOT EXISTS idx_campaign_loop_union_gate_spec_campaign
+  ON campaign_loop_union_gate_spec(campaign_id, ordinal);
+CREATE TRIGGER IF NOT EXISTS campaign_loop_union_gate_spec_immutable
+  BEFORE UPDATE ON campaign_loop_union_gate_spec
+  BEGIN SELECT RAISE(ABORT, 'campaign loop union gate specs are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS campaign_loop_union_gate_spec_no_delete
+  BEFORE DELETE ON campaign_loop_union_gate_spec
+  BEGIN SELECT RAISE(ABORT, 'campaign loop union gate specs are append-only'); END;
+
+CREATE TABLE IF NOT EXISTS campaign_loop_union_gate_run (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  union_id        INTEGER NOT NULL REFERENCES campaign_loop_union(id),
+  ordinal         INTEGER NOT NULL CHECK (ordinal > 0),
+  gate_name       TEXT NOT NULL,
+  verdict         TEXT NOT NULL CHECK (verdict IN ('PASS','FAIL')),
+  output_json     TEXT NOT NULL DEFAULT '{}',
+  provenance_json TEXT NOT NULL CHECK (length(trim(provenance_json)) > 2),
+  created_at      TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(union_id, ordinal)
+);
+CREATE INDEX IF NOT EXISTS idx_campaign_loop_union_gate_run_union
+  ON campaign_loop_union_gate_run(union_id, ordinal);
+CREATE TRIGGER IF NOT EXISTS campaign_loop_union_gate_run_immutable
+  BEFORE UPDATE ON campaign_loop_union_gate_run
+  BEGIN SELECT RAISE(ABORT, 'campaign loop union gate runs are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS campaign_loop_union_gate_run_no_delete
+  BEFORE DELETE ON campaign_loop_union_gate_run
+  BEGIN SELECT RAISE(ABORT, 'campaign loop union gate runs are append-only'); END;
+
+CREATE TABLE IF NOT EXISTS campaign_loop_ship_approval (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  union_id        INTEGER NOT NULL REFERENCES campaign_loop_union(id),
+  decision        TEXT NOT NULL CHECK (decision IN ('approve','reject')),
+  approver        TEXT NOT NULL,
+  scope_json      TEXT NOT NULL DEFAULT '{}',
+  union_digest    TEXT NOT NULL,
+  reason          TEXT NOT NULL DEFAULT '',
+  provenance_json TEXT NOT NULL CHECK (length(trim(provenance_json)) > 2),
+  created_at      TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_campaign_loop_ship_approval_union
+  ON campaign_loop_ship_approval(union_id, id);
+CREATE TRIGGER IF NOT EXISTS campaign_loop_ship_approval_immutable
+  BEFORE UPDATE ON campaign_loop_ship_approval
+  BEGIN SELECT RAISE(ABORT, 'campaign loop ship approvals are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS campaign_loop_ship_approval_no_delete
+  BEFORE DELETE ON campaign_loop_ship_approval
+  BEGIN SELECT RAISE(ABORT, 'campaign loop ship approvals are append-only'); END;
+
+CREATE TABLE IF NOT EXISTS campaign_loop_member (
+  campaign_id  INTEGER NOT NULL REFERENCES campaign(id),
+  user_id      TEXT NOT NULL,
+  role         TEXT NOT NULL CHECK (role IN ('owner','editor','reviewer','viewer')),
+  notifications INTEGER NOT NULL DEFAULT 1 CHECK (notifications IN (0,1)),
+  joined_at    TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (campaign_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS campaign_loop_invite (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  campaign_id     INTEGER NOT NULL REFERENCES campaign(id),
+  user_id         TEXT NOT NULL,
+  role            TEXT NOT NULL CHECK (role IN ('owner','editor','reviewer','viewer')),
+  token_digest    TEXT NOT NULL UNIQUE,
+  expires_at      TEXT NOT NULL,
+  created_by      TEXT NOT NULL,
+  provenance_json TEXT NOT NULL CHECK (length(trim(provenance_json)) > 2),
+  created_at      TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_campaign_loop_invite_campaign
+  ON campaign_loop_invite(campaign_id, user_id, expires_at);
+CREATE TRIGGER IF NOT EXISTS campaign_loop_invite_immutable
+  BEFORE UPDATE ON campaign_loop_invite
+  BEGIN SELECT RAISE(ABORT, 'campaign loop invites are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS campaign_loop_invite_no_delete
+  BEFORE DELETE ON campaign_loop_invite
+  BEGIN SELECT RAISE(ABORT, 'campaign loop invites are append-only'); END;
+
+CREATE TABLE IF NOT EXISTS campaign_loop_assignment (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  lane_id         INTEGER NOT NULL REFERENCES campaign_loop_lane(id),
+  assignee        TEXT NOT NULL,
+  assigned_by     TEXT NOT NULL,
+  provenance_json TEXT NOT NULL CHECK (length(trim(provenance_json)) > 2),
+  created_at      TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_campaign_loop_assignment_lane
+  ON campaign_loop_assignment(lane_id, id);
+CREATE TRIGGER IF NOT EXISTS campaign_loop_assignment_immutable
+  BEFORE UPDATE ON campaign_loop_assignment
+  BEGIN SELECT RAISE(ABORT, 'campaign loop assignments are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS campaign_loop_assignment_no_delete
+  BEFORE DELETE ON campaign_loop_assignment
+  BEGIN SELECT RAISE(ABORT, 'campaign loop assignments are append-only'); END;
+
+CREATE TABLE IF NOT EXISTS campaign_loop_presence (
+  campaign_id INTEGER NOT NULL REFERENCES campaign(id),
+  user_id     TEXT NOT NULL,
+  state       TEXT NOT NULL DEFAULT 'active' CHECK (state IN ('active','away','offline')),
+  context_json TEXT NOT NULL DEFAULT '{}',
+  last_seen_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (campaign_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS campaign_loop_comment (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  campaign_id     INTEGER NOT NULL REFERENCES campaign(id),
+  lane_id         INTEGER REFERENCES campaign_loop_lane(id),
+  evaluation_id   INTEGER REFERENCES campaign_loop_evaluation(id),
+  author          TEXT NOT NULL,
+  body            TEXT NOT NULL CHECK (length(trim(body)) > 0),
+  provenance_json TEXT NOT NULL CHECK (length(trim(provenance_json)) > 2),
+  created_at      TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_campaign_loop_comment_campaign
+  ON campaign_loop_comment(campaign_id, lane_id, id);
+CREATE TRIGGER IF NOT EXISTS campaign_loop_comment_immutable
+  BEFORE UPDATE ON campaign_loop_comment
+  BEGIN SELECT RAISE(ABORT, 'campaign loop comments are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS campaign_loop_comment_no_delete
+  BEFORE DELETE ON campaign_loop_comment
+  BEGIN SELECT RAISE(ABORT, 'campaign loop comments are append-only'); END;
+
+CREATE TABLE IF NOT EXISTS campaign_loop_activity (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  campaign_id     INTEGER NOT NULL REFERENCES campaign(id),
+  lane_id         INTEGER REFERENCES campaign_loop_lane(id),
+  actor           TEXT NOT NULL,
+  event_type      TEXT NOT NULL,
+  detail_json     TEXT NOT NULL DEFAULT '{}',
+  provenance_json TEXT NOT NULL CHECK (length(trim(provenance_json)) > 2),
+  created_at      TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_campaign_loop_activity_campaign
+  ON campaign_loop_activity(campaign_id, id);
+CREATE TRIGGER IF NOT EXISTS campaign_loop_activity_immutable
+  BEFORE UPDATE ON campaign_loop_activity
+  BEGIN SELECT RAISE(ABORT, 'campaign loop activity is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS campaign_loop_activity_no_delete
+  BEFORE DELETE ON campaign_loop_activity
+  BEGIN SELECT RAISE(ABORT, 'campaign loop activity is append-only'); END;
+
+CREATE TABLE IF NOT EXISTS campaign_loop_notification (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  campaign_id INTEGER NOT NULL REFERENCES campaign(id),
+  recipient   TEXT NOT NULL,
+  activity_id INTEGER NOT NULL REFERENCES campaign_loop_activity(id),
+  kind        TEXT NOT NULL DEFAULT 'activity',
+  status      TEXT NOT NULL DEFAULT 'unread' CHECK (status IN ('unread','read')),
+  created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+  read_at     TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_campaign_loop_notification_recipient
+  ON campaign_loop_notification(recipient, status, id);
+
+-- Immutable provenance for projections imported from an already-completed
+-- external campaign. Historical importers write observations without
+-- replaying them as present-day authenticated mutations; campaign_loop rows
+-- link back here through provenance_json.source_observation_keys.
+CREATE TABLE IF NOT EXISTS campaign_artifact_import (
+  manifest_digest TEXT PRIMARY KEY,
+  campaign_id     INTEGER NOT NULL REFERENCES campaign(id),
+  source_root     TEXT NOT NULL,
+  window_start    TEXT NOT NULL,
+  window_end      TEXT NOT NULL,
+  imported_by     TEXT NOT NULL,
+  mapping_version INTEGER NOT NULL CHECK (mapping_version > 0),
+  manifest_json   TEXT NOT NULL CHECK (json_valid(manifest_json)),
+  created_at      TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_campaign_artifact_import_campaign
+  ON campaign_artifact_import(campaign_id);
+CREATE TRIGGER IF NOT EXISTS campaign_artifact_import_immutable
+  BEFORE UPDATE ON campaign_artifact_import
+  BEGIN SELECT RAISE(ABORT, 'campaign artifact imports are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS campaign_artifact_import_no_delete
+  BEFORE DELETE ON campaign_artifact_import
+  BEGIN SELECT RAISE(ABORT, 'campaign artifact imports are append-only'); END;
+
+CREATE TABLE IF NOT EXISTS campaign_observation (
+  id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+  manifest_digest    TEXT NOT NULL REFERENCES campaign_artifact_import(manifest_digest),
+  campaign_id        INTEGER NOT NULL REFERENCES campaign(id),
+  observation_key    TEXT NOT NULL,
+  lane_key           TEXT NOT NULL DEFAULT '',
+  observation_kind   TEXT NOT NULL CHECK (observation_kind IN ('direct','derived')),
+  event_type         TEXT NOT NULL,
+  observed_at        TEXT,
+  observed_actor     TEXT NOT NULL DEFAULT '',
+  source_locator     TEXT NOT NULL,
+  source_digest      TEXT NOT NULL,
+  payload_json       TEXT NOT NULL CHECK (json_valid(payload_json)),
+  created_at         TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(manifest_digest, observation_key)
+);
+CREATE INDEX IF NOT EXISTS idx_campaign_observation_campaign
+  ON campaign_observation(campaign_id, lane_key, id);
+CREATE TRIGGER IF NOT EXISTS campaign_observation_immutable
+  BEFORE UPDATE ON campaign_observation
+  BEGIN SELECT RAISE(ABORT, 'campaign observations are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS campaign_observation_no_delete
+  BEFORE DELETE ON campaign_observation
+  BEGIN SELECT RAISE(ABORT, 'campaign observations are append-only'); END;
+
 CREATE TABLE IF NOT EXISTS review_rule_proposal (
   id                  INTEGER PRIMARY KEY AUTOINCREMENT,
   category            TEXT NOT NULL,
@@ -488,7 +950,17 @@ CREATE TABLE IF NOT EXISTS fix_branch_validation (
   guard_passed  INTEGER,
   passed        INTEGER NOT NULL CHECK (passed IN (0,1)),
   log_digest    TEXT,
-  created_at    TEXT NOT NULL DEFAULT (datetime('now'))
+  environment_digest TEXT CHECK (
+                       environment_digest IS NULL OR
+                       (length(environment_digest) = 64 AND
+                        environment_digest = lower(environment_digest))),
+  environment_json TEXT CHECK (
+                     environment_json IS NULL OR json_valid(environment_json)),
+  created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+  CHECK (
+    (environment_digest IS NULL AND environment_json IS NULL) OR
+    (environment_digest IS NOT NULL AND environment_json IS NOT NULL)
+  )
 );
 CREATE INDEX IF NOT EXISTS idx_fix_branch_validation_branch
   ON fix_branch_validation(fix_branch_id);
@@ -504,6 +976,8 @@ CREATE TABLE IF NOT EXISTS fix_branch_review (
   fix_branch_id     INTEGER NOT NULL REFERENCES fix_branch(id),
   tested_sha        TEXT NOT NULL,
   reviewer          TEXT NOT NULL,
+  identity_source   TEXT NOT NULL DEFAULT 'legacy:unrecorded'
+                    CHECK (length(trim(identity_source)) BETWEEN 1 AND 256),
   decision          TEXT NOT NULL CHECK (decision IN (
                       'approve','reject','needs-changes')),
   rationale         TEXT NOT NULL DEFAULT '',
@@ -608,3 +1082,51 @@ CREATE TRIGGER IF NOT EXISTS judgement_revision_immutable
 CREATE TRIGGER IF NOT EXISTS judgement_revision_no_delete
   BEFORE DELETE ON judgement_revision
   BEGIN SELECT RAISE(ABORT, 'judgement_revision rows are append-only'); END;
+
+-- Generated artifacts become visible before the complete judgement batch is ready.
+CREATE TABLE IF NOT EXISTS generated_work_order (
+  domain_id INTEGER NOT NULL REFERENCES domain(id),
+  item_id TEXT NOT NULL,
+  payload TEXT NOT NULL CHECK(json_valid(payload)),
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY(domain_id,item_id)
+);
+
+CREATE TABLE IF NOT EXISTS agent_output (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  branch_name TEXT NOT NULL,
+  workorder_ref TEXT NOT NULL,
+  body TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_agent_output_branch ON agent_output(branch_name,id);
+
+CREATE TABLE IF NOT EXISTS work_order_pr (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  campaign_id INTEGER NOT NULL REFERENCES campaign(id),
+  fix_branch_id INTEGER NOT NULL REFERENCES fix_branch(id),
+  head_sha TEXT NOT NULL,
+  requested_by TEXT NOT NULL,
+  identity_source TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'queued' CHECK(state IN ('queued','running','complete','blocked')),
+  url TEXT NOT NULL DEFAULT '',
+  error TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(fix_branch_id,head_sha)
+);
+
+CREATE TABLE IF NOT EXISTS campaign_source_snapshot (
+  campaign_id INTEGER NOT NULL REFERENCES campaign(id),
+  source_id INTEGER NOT NULL REFERENCES source(id),
+  content_json TEXT NOT NULL CHECK(json_valid(content_json)),
+  PRIMARY KEY(campaign_id,source_id)
+);
+
+-- Credential-free worker hands exact tested commits to the separate publisher.
+CREATE TABLE IF NOT EXISTS work_order_pr_bundle (
+  request_id INTEGER PRIMARY KEY REFERENCES work_order_pr(id),
+  head_sha TEXT NOT NULL,
+  base_sha TEXT NOT NULL,
+  digest TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);

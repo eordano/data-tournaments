@@ -1,19 +1,11 @@
-"""DSPy program: extract Cards from a piece of corpus text.
+"""DSPy program: extract Cards from corpus text.
 
-Per-item generation failures are classified into an explicit taxonomy so the
-corpus loop in bin/generate_cards.py can report *why* an item was lost:
-
-* ``CardGenTimeout``    — the LM call timed out.
-* ``CardGenParseError`` — the LM answered, but the payload is malformed.
-* ``CardGenTruncation`` — the LM hit its output-token limit, so the payload
-  is (or may be) incomplete. A truncated finding is never silently repaired
-  into a valid-looking one: dspy's JSON adapter can "fix" a payload that is
-  merely missing its closing bracket, so we check the provider's
-  ``finish_reason`` even when parsing nominally succeeded and fail the item
-  instead.
+Failure taxonomy for bin/generate_cards.py: ``CardGenTimeout``, ``CardGenParseError``,
+``CardGenTruncation`` (output-token limit hit; checked via the provider's
+``finish_reason`` even when parsing succeeded, because dspy's JSON adapter can "fix" a
+payload missing only its closing bracket).
 """
 from __future__ import annotations
-from typing import Optional
 
 import dspy
 import pydantic
@@ -21,12 +13,9 @@ from dspy.utils.exceptions import AdapterParseError
 
 from bin import prompts as _prompts
 
-class CardGenError(Exception):
-    """Base class for classified per-item generation failures.
 
-    ``failure_class`` is a short machine-readable label used in loop
-    diagnostics (``failure=<class>``) and per-class counters.
-    """
+class CardGenError(Exception):
+    """Base of classified failures; ``failure_class`` is the ``failure=<class>`` label."""
 
     failure_class = "error"
 
@@ -51,19 +40,14 @@ OUTPUT_CONTRACT = (
 )
 
 def _is_timeout_error(exc: BaseException) -> bool:
-    """True for stdlib TimeoutError and provider timeout types (litellm.Timeout,
-    httpx.ReadTimeout, ...) without importing every provider library."""
+    """stdlib TimeoutError or provider timeout types, without importing every provider."""
     if isinstance(exc, TimeoutError):
         return True
     return any("timeout" in cls.__name__.lower() for cls in type(exc).__mro__)
 
-def _finish_reason_hit_limit(lm, start_idx: int, *, last_only: bool = False) -> Optional[str]:
-    """Return the offending finish_reason if any LM call made since
-    ``start_idx`` exhausted the output budget, else None.
-
-    ``last_only`` restricts the check to the most recent call — on a
-    successful parse only the final (winning) attempt matters.
-    """
+def _finish_reason_hit_limit(lm, start_idx: int, *, last_only: bool = False) -> str | None:
+    """Offending finish_reason if any LM call since ``start_idx`` (only the last, with
+    ``last_only``) exhausted the output budget, else None."""
     history = list(getattr(lm, "history", None) or [])
     entries = history[start_idx:]
     if not entries:
@@ -88,7 +72,7 @@ def _finish_reason_hit_limit(lm, start_idx: int, *, last_only: bool = False) -> 
 class Card(pydantic.BaseModel):
     title: str
     body: str
-    source_ref: Optional[str] = None
+    source_ref: str | None = None
 
 class CardGenSig(dspy.Signature):
     """Extract one or more cards from a piece of corpus text.
@@ -108,14 +92,9 @@ class CardGenSig(dspy.Signature):
     )
 
 class CardGen(dspy.Module):
-    """A DSPy module wrapping a Predict whose system prompt comes from
-    Langfuse Prompts at construction time.
-
-    Subclasses may swap ``signature_cls`` / ``item_model`` / ``output_field``
-    / ``contract`` to generate richer artifacts (see
-    bin/generators/workorder_gen.py) while inheriting the full failure
-    taxonomy: timeout, parse-error, truncation, no silent repair.
-    """
+    """Predict wrapper whose system prompt comes from Langfuse at construction; subclasses
+    swap ``signature_cls``/``item_model``/``output_field``/``contract``
+    (bin/generators/workorder_gen.py) and inherit the failure taxonomy."""
 
     signature_cls = CardGenSig
     item_model = Card

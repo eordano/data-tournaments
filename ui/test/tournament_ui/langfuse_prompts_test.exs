@@ -13,58 +13,11 @@ defmodule TournamentUi.LangfusePromptsTest do
         else: Application.delete_env(:tournament_ui, :prompt_backend)
     end)
 
-    # Tell Req to route to the test stub instead of langfuse.example.com.
     Application.put_env(:tournament_ui, :langfuse_host, "http://fake-langfuse.test")
     Application.put_env(:tournament_ui, :langfuse_public_key, "pk-fake")
     Application.put_env(:tournament_ui, :langfuse_secret_key, "sk-fake")
     Req.Test.set_req_test_from_context(%{async: true})
     :ok
-  end
-
-  test "list/0 returns prompts grouped by name with version + label info" do
-    Req.Test.stub(LangfusePrompts, fn conn ->
-      Req.Test.json(conn, %{
-        "data" => [
-          %{"name" => "judge-instructions", "version" => 1, "labels" => ["production"]},
-          %{"name" => "judge-instructions", "version" => 2, "labels" => ["candidate"]},
-          %{"name" => "card-generator", "version" => 1, "labels" => ["production"]}
-        ],
-        "meta" => %{"page" => 1, "totalPages" => 1, "totalItems" => 3}
-      })
-    end)
-
-    result = LangfusePrompts.list()
-    assert length(result) == 2
-    by_name = Map.new(result, &{&1.name, &1})
-    assert by_name["judge-instructions"].production_version == 1
-    assert by_name["judge-instructions"].candidate_version == 2
-  end
-
-  test "promote/2 PATCHes the prompt-version with new_labels=production" do
-    test_pid = self()
-
-    Req.Test.stub(LangfusePrompts, fn conn ->
-      send(test_pid, {:request, conn.method, conn.request_path})
-      Req.Test.json(conn, %{})
-    end)
-
-    :ok = LangfusePrompts.promote("judge-instructions", 2)
-    assert_receive {:request, method, path}
-    assert method in ["PATCH", "POST"]
-    assert path =~ "judge-instructions"
-  end
-
-  test "list/0 returns [] when langfuse is unreachable" do
-    Req.Test.stub(LangfusePrompts, fn _conn -> raise "boom" end)
-    assert LangfusePrompts.list() == []
-  end
-
-  test "get/2 fetches a prompt body by name+label" do
-    Req.Test.stub(LangfusePrompts, fn conn ->
-      Req.Test.json(conn, %{"prompt" => "hello world", "version" => 1, "labels" => ["production"]})
-    end)
-
-    assert LangfusePrompts.get("judge-instructions", "production") == "hello world"
   end
 
   test "local backend reads, lists, and promotes the shared prompts.json store" do

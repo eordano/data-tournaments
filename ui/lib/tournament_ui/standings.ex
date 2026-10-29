@@ -1,24 +1,10 @@
 defmodule TournamentUi.Standings do
   @moduledoc """
-  Read side of the points table.
-
-  Every number this module returns was computed by `bin/standings_view.py`
-  through `bin/swiss.py` and stored in the `standings_view` table. There is
-  no points constant here, no discard set, and no rank derivation — a
-  second scoring implementation in Elixir is exactly how the two halves
-  came to disagree about who was in the pool (Elixir classified verdicts by
-  prefix, Python by an exact map; Elixir folded pairings by
-  `{db_path, match_id}`, Python by the pair key the design makes
-  load-bearing). The fix is that only one of them scores anything.
-
-  `table/1` is one SELECT plus a JSON decode, so a page paints without ever
-  waiting on a Python process. `materialise/0` is the write side and is
-  deliberately a separate call: run it off the render path.
-
-  A scope that has never been materialised reports `materialised?: false`
-  rather than an empty table — "nothing judged yet" and "nobody has
-  recomputed the view" are different facts, and rendering them the same way
-  is how a person mistakes an unrefreshed page for an empty corpus.
+  Read side of the points table. Every number comes from `bin/standings_view.py` via
+  `bin/swiss.py` stored in `standings_view`; nothing is scored here, because a second scorer is
+  how the two halves disagreed about who was in the pool. `table/1` is one SELECT; `materialise/0`
+  is the separate, blocking write side. An unmaterialised scope reports `materialised?: false`,
+  not an empty table.
   """
 
   alias TournamentUi.Judgement
@@ -39,25 +25,11 @@ defmodule TournamentUi.Standings do
   @empty_totals %{rubrics: 0, items: 0, matches: 0, discarded: 0}
 
   @doc """
-  The materialised table for one scope.
-
-  Options: `:domain` (nil = every domain), `:rater_type` (default
-  `"human"`; nil = every rater).
-
-      %{
-        materialised?: bool,
-        computed_at: nil | binary,
-        behind_by: n,             # verdict rows written since it was computed
-        scope: %{domain: ..., rater_type: ...},
-        tables: [table],          # one per pair rubric with judgements
-        totals: %{rubrics:, items:, matches:, discarded:},
-        unscored_verdicts: [%{verdict:, count:}],
-        unpairable_rows: n
-      }
-
-  Each `table` carries `:rubric`, `:rubric_version`, `:round`, `:matches`,
-  `:stale_matches`, `:top_group_points`, `:standings` and `:discards`,
-  every field already final.
+  Materialised table for a scope (`:domain`, `:rater_type` default "human"; nil = all):
+  `%{materialised?, computed_at, behind_by, scope, tables, totals: %{rubrics, items, matches,
+  discarded}, unscored_verdicts, unpairable_rows}`; each table carries `:rubric`,
+  `:rubric_version`, `:round`, `:matches`, `:stale_matches`, `:top_group_points`, `:standings`,
+  `:discards`.
   """
   def table(opts \\ []) do
     domain = Keyword.get(opts, :domain) || @every_domain
@@ -69,16 +41,7 @@ defmodule TournamentUi.Standings do
     end
   end
 
-  @doc """
-  Recompute every scope by running `bin/standings_view.py refresh`.
-
-  Blocking and explicit: never call it while painting a page. Returns `:ok`
-  or `{:error, reason}` — the page keeps rendering the last good table
-  either way, which is the point of materialising it.
-
-  Tests can override the command with `STANDINGS_VIEW_CMD` (whitespace
-  split; `refresh` is appended).
-  """
+  @doc "Blocking recompute via `bin/standings_view.py refresh` (`STANDINGS_VIEW_CMD` overrides, whitespace-split, `refresh` appended); `:ok` or `{:error, reason}`. Never call while painting a page."
   def materialise do
     {cmd, args} = refresh_cli()
 

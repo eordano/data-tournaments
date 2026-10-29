@@ -1,26 +1,14 @@
-"""SweepSpec: the declared, versioned configuration of a review sweep.
+"""SweepSpec: the declared, versioned configuration of a review sweep
+(docs/design/sweeps.md).
 
-A sweep is a campaign whose behavior is DATA, not convention
-(docs/design/sweeps.md). The August bugsweeps hardcoded their process —
-three adversarial lenses, one repair cycle, RED/GREEN validation, human
-publish gate — in the operator's head; a SweepSpec makes each of those a
-declared field so the same machinery runs performance sweeps, feature
-reviews (foundry stories), and hot-or-slop quality judging.
-
-The spec is frozen and content-addressed like every landscape artifact:
-``digest()`` hashes the canonical JSON form, and bin/campaigns.py stores
-both on the campaign row (``spec_json``/``spec_digest``) at creation, so a
-running sweep can never drift from the spec it was launched with.
-
-Round discipline is the load-bearing part: ``rounds.max`` caps review
-rounds (the anti-11-serial-rounds rule), ``rounds.batching`` requires every
-configured lens to report inside a round before it can close, and
-``rounds.convergence`` names the criterion under which a closing round
-counts as converged. bin/campaigns.py enforces all three.
+Frozen and content-addressed; bin/campaigns.py stores ``spec_json``/``spec_digest`` on
+the campaign row at creation. Round discipline: ``rounds.max`` caps rounds,
+``rounds.batching`` requires every lens to report before a round closes,
+``rounds.convergence`` names the criterion; bin/campaigns.py enforces all three.
 """
 from __future__ import annotations
 
-from typing import Literal, Optional
+from typing import Literal
 
 import pydantic
 
@@ -33,26 +21,33 @@ CONVERGENCE_CRITERIA = ("no_new_confirmed_findings", "all_findings_settled")
 class _Frozen(pydantic.BaseModel):
     model_config = pydantic.ConfigDict(frozen=True, extra="forbid")
 
+def _stripped(*fields: str, message: str):
+    def check(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError(message)
+        return v
+    return pydantic.field_validator(*fields)(check)
+
+def _at_least_one(field: str, message: str):
+    def check(cls, v: int) -> int:
+        if v < 1:
+            raise ValueError(message)
+        return v
+    return pydantic.field_validator(field)(check)
+
 class LensSpec(_Frozen):
-    """One adversarial review lens. ``prompt_ref`` is a prompt-registry
-    reference (``name`` or ``name@label``, bin/prompts.py) — lens prompts
-    are versioned data, never inline strings."""
+    """``prompt_ref`` is a bin/prompts.py reference (``name`` or ``name@label``), never
+    inline text."""
 
     name: str
     prompt_ref: str
     burden: Literal["refute", "confirm"] = "refute"
-
-    @pydantic.field_validator("name", "prompt_ref")
-    @classmethod
-    def _nonempty(cls, v: str) -> str:
-        v = v.strip()
-        if not v:
-            raise ValueError("must be non-empty")
-        return v
+    _nonempty = _stripped("name", "prompt_ref", message="must be non-empty")
 
 class HumanPanelSpec(_Frozen):
-    """Human judging leg: which EvalTemplate rubric feeds the wheel and
-    whether a human verdict is required for quorum."""
+    """Which EvalTemplate rubric feeds the wheel and whether a human verdict is required
+    for quorum."""
 
     rubric: str = ""
     judgement_kind: Literal["pair", "single"] = "single"
@@ -60,7 +55,7 @@ class HumanPanelSpec(_Frozen):
 
 class PanelSpec(_Frozen):
     lenses: tuple[LensSpec, ...]
-    human: Optional[HumanPanelSpec] = None
+    human: HumanPanelSpec | None = None
     quorum: Literal["all_lenses", "all_lenses_and_human"] = "all_lenses"
 
     @pydantic.field_validator("lenses")
@@ -74,19 +69,15 @@ class PanelSpec(_Frozen):
         return v
 
     @pydantic.model_validator(mode="after")
-    def _quorum_needs_human(self) -> "PanelSpec":
+    def _quorum_needs_human(self) -> PanelSpec:
         if self.quorum == "all_lenses_and_human" and self.human is None:
             raise ValueError("quorum 'all_lenses_and_human' requires panel.human")
         return self
 
 class RoundsSpec(_Frozen):
-    """Round structure. ``repair_max_cycles_per_finding`` is a binary
-    toggle over the one-repair-cycle rule, whose enforced unit is
-    PER-REFUTE depth: 1 keeps the rule (each REFUTE may be answered by at
-    most one repair, backstopped by a unique index), 0 forbids repairs
-    entirely. It does NOT cap total repairs across a finding's lifetime —
-    that is bounded by ``max`` × panel size, which is the actual
-    anti-drip guarantee."""
+    """``repair_max_cycles_per_finding`` is PER-REFUTE depth (1 = one repair per REFUTE,
+    unique-index backstopped; 0 = no repairs); total repairs are bounded by ``max`` x panel
+    size."""
 
     max: int = 3
     batching: Literal["required", "none"] = "required"
@@ -94,13 +85,7 @@ class RoundsSpec(_Frozen):
         "no_new_confirmed_findings"
     )
     repair_max_cycles_per_finding: int = 1
-
-    @pydantic.field_validator("max")
-    @classmethod
-    def _positive(cls, v: int) -> int:
-        if v < 1:
-            raise ValueError("rounds.max must be >= 1")
-        return v
+    _positive = _at_least_one("max", "rounds.max must be >= 1")
 
     @pydantic.field_validator("repair_max_cycles_per_finding")
     @classmethod
@@ -113,27 +98,19 @@ class RoundsSpec(_Frozen):
         return v
 
 class PerfBudget(_Frozen):
-    """One quantitative budget: ``measured`` vs ``budget`` under
-    ``direction`` ('max': measured <= budget passes; 'min': >=)."""
+    """``measured`` vs ``budget``; 'max' passes when measured <= budget, 'min' when >=."""
 
     metric: str
     budget: float = pydantic.Field(allow_inf_nan=False)
     direction: Literal["max", "min"] = "max"
-
-    @pydantic.field_validator("metric")
-    @classmethod
-    def _nonempty(cls, v: str) -> str:
-        v = v.strip()
-        if not v:
-            raise ValueError("metric must be non-empty")
-        return v
+    _nonempty = _stripped("metric", message="metric must be non-empty")
 
 class ValidationSpec(_Frozen):
     mode: Literal["red_green", "perf_budget", "rubric_only"] = "red_green"
     perf_budgets: tuple[PerfBudget, ...] = ()
 
     @pydantic.model_validator(mode="after")
-    def _budgets_iff_perf(self) -> "ValidationSpec":
+    def _budgets_iff_perf(self) -> ValidationSpec:
         if self.mode == "perf_budget" and not self.perf_budgets:
             raise ValueError("validation.mode 'perf_budget' requires perf_budgets")
         if self.mode != "perf_budget" and self.perf_budgets:
@@ -141,32 +118,17 @@ class ValidationSpec(_Frozen):
         return self
 
 class CorpusSourceSpec(_Frozen):
-    """One corpus source: an intake adapter kind plus its config. The
-    adapter name is validated at ingest time against the live registry
-    (bin/campaign_intake.py), not here — the spec stays importable without
-    the adapter stack."""
+    """Intake adapter kind + config; the name is validated at ingest
+    (bin/campaign_intake.py), not here."""
 
     adapter: str
     config: dict = pydantic.Field(default_factory=dict)
-
-    @pydantic.field_validator("adapter")
-    @classmethod
-    def _nonempty(cls, v: str) -> str:
-        v = v.strip()
-        if not v:
-            raise ValueError("adapter must be non-empty")
-        return v
+    _nonempty = _stripped("adapter", message="adapter must be non-empty")
 
 class IntakeSpec(_Frozen):
     max_candidates: int = 30
     rationale_required: bool = True
-
-    @pydantic.field_validator("max_candidates")
-    @classmethod
-    def _positive(cls, v: int) -> int:
-        if v < 1:
-            raise ValueError("intake.max_candidates must be >= 1")
-        return v
+    _positive = _at_least_one("max_candidates", "intake.max_candidates must be >= 1")
 
 class PublishSpec(_Frozen):
     gate: Literal["human", "none"] = "human"
@@ -176,22 +138,13 @@ class PublishSpec(_Frozen):
 
 
 class RunnerSpec(_Frozen):
-    """How the sweep's agent loop is enacted. Absent runner == manual
-    (humans/ad-hoc agents drive the CLI). ``driver`` names the agent
-    runtime; ``parallel`` caps concurrent lens workers per round;
-    ``model`` optionally pins the runtime's model. The runner NEVER owns
-    convergence — the round guards do; a driver is just hands."""
+    """Absent = manual. ``driver`` names the runtime, ``parallel`` caps lens workers per
+    round, ``model`` pins the model; the runner never owns convergence."""
 
     driver: Literal["opencode", "claude-workflow"]
     model: str = ""
     parallel: int = 4
-
-    @pydantic.field_validator("parallel")
-    @classmethod
-    def _positive(cls, v: int) -> int:
-        if v < 1:
-            raise ValueError("runner.parallel must be >= 1")
-        return v
+    _positive = _at_least_one("parallel", "runner.parallel must be >= 1")
 
 class SweepSpec(_Frozen):
     kind: Literal["bugsweep", "perfsweep", "featuresweep", "slopsweep"]
@@ -201,10 +154,10 @@ class SweepSpec(_Frozen):
     rounds: RoundsSpec = RoundsSpec()
     validation: ValidationSpec = ValidationSpec()
     publish: PublishSpec = PublishSpec()
-    runner: Optional[RunnerSpec] = None
+    runner: RunnerSpec | None = None
 
     @pydantic.model_validator(mode="after")
-    def _kind_validation_fit(self) -> "SweepSpec":
+    def _kind_validation_fit(self) -> SweepSpec:
         if self.kind == "perfsweep" and self.validation.mode != "perf_budget":
             raise ValueError("perfsweep requires validation.mode 'perf_budget'")
         if self.kind == "slopsweep" and self.validation.mode == "red_green":
@@ -221,7 +174,5 @@ class SweepSpec(_Frozen):
         return content_digest(self.model_dump(mode="json"))
 
 def validate_spec(payload: dict) -> SweepSpec:
-    """Parse+validate a raw spec dict. Raises pydantic.ValidationError with
-    field paths on any violation — a malformed spec must fail at campaign
-    creation, never at round three."""
+    """pydantic.ValidationError with field paths; a malformed spec fails at creation."""
     return SweepSpec.model_validate(payload)

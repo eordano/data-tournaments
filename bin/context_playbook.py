@@ -1,15 +1,11 @@
-"""Structured, incremental context playbooks for judge optimization.
-
-The production prompt remains the immutable seed. Optimizers may add or refine
-small, addressable lessons inside the marked playbook block, which avoids the
-progressive information loss caused by repeatedly replacing the whole prompt.
-"""
+"""Incremental context playbooks for judge optimization: the production prompt is the
+immutable seed; optimizers add addressable lessons inside the marked playbook block."""
 from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
-from typing import Iterable
 
 START_MARKER = "<!-- context-playbook:start -->"
 END_MARKER = "<!-- context-playbook:end -->"
@@ -36,23 +32,19 @@ def _clean_content(value: str) -> str:
 def _content_key(value: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", _clean_content(value).lower()).strip()
 
+_SECTION_ALIASES = {
+    alias: section
+    for section, aliases in zip(SECTIONS, (
+        ("STRATEGY", "STRATEGIES", "INSIGHT", "INSIGHTS"),
+        ("EVIDENCE", "EVIDENCE CHECK", "CHECK", "CHECKS"),
+        ("MISTAKE", "MISTAKES", "PITFALL", "PITFALLS"),
+    ))
+    for alias in aliases
+}
+
 def _section(value: str) -> str:
     normalized = str(value).strip().upper().replace("_", " ").replace("-", " ")
-    aliases = {
-        "STRATEGY": SECTIONS[0],
-        "STRATEGIES": SECTIONS[0],
-        "INSIGHT": SECTIONS[0],
-        "INSIGHTS": SECTIONS[0],
-        "EVIDENCE": SECTIONS[1],
-        "EVIDENCE CHECK": SECTIONS[1],
-        "CHECK": SECTIONS[1],
-        "CHECKS": SECTIONS[1],
-        "MISTAKE": SECTIONS[2],
-        "MISTAKES": SECTIONS[2],
-        "PITFALL": SECTIONS[2],
-        "PITFALLS": SECTIONS[2],
-    }
-    return normalized if normalized in SECTIONS else aliases.get(normalized, SECTIONS[0])
+    return normalized if normalized in SECTIONS else _SECTION_ALIASES.get(normalized, SECTIONS[0])
 
 def _entry_id(section: str, content: str, domain: str = "") -> str:
     prefix = {SECTIONS[0]: "str", SECTIONS[1]: "chk", SECTIONS[2]: "mis"}[section]
@@ -97,19 +89,13 @@ def merge_entries(
     provenance: str = "",
     domain: str = "",
 ) -> list[PlaybookEntry]:
-    """Deterministically apply curator delta operations without rewriting history.
+    """Apply curator deltas deterministically.
 
-    Each delta may carry an ``op``: ``add`` (default), ``reinforce``
-    (helpful+1), ``weaken`` (harmful+1), or ``retire`` (remove). Targets are
-    located by ``id`` first, then by normalized content. After all deltas are
-    applied, entries whose harmful count exceeds their helpful count are
-    pruned once they have at least ``PRUNE_MIN_EVIDENCE`` total evidence.
-
-    When ``domain`` is set, the merge is domain-bounded: additions are forced
-    into that domain regardless of what the delta claims, and lifecycle ops
-    (reinforce/weaken/retire) may only target entries of that same domain.
-    Global (unscoped) entries and other domains' entries are immutable to a
-    scoped run, so one domain's evidence can never erode another's lessons.
+    ``op``: ``add`` (default), ``reinforce`` (helpful+1), ``weaken`` (harmful+1),
+    ``retire``; targets by ``id`` then normalized content. Entries with harmful > helpful
+    are pruned once evidence >= ``PRUNE_MIN_EVIDENCE``. With ``domain`` set, additions are
+    forced into it and lifecycle ops may only target that domain's entries; unscoped and
+    foreign entries are immutable to a scoped run.
     """
     active = _clean_content(domain).replace(" ", "-")
     merged: list = list(existing)
@@ -188,12 +174,8 @@ def merge_entries(
 def entries_for_domain(
     entries: Iterable[PlaybookEntry], domain: str = ""
 ) -> list[PlaybookEntry]:
-    """Select entries applicable to ``domain``.
-
-    Unscoped entries (``domain == ""``) apply everywhere. Scoped entries only
-    apply to their own domain. An empty ``domain`` returns unscoped entries
-    only, so global prompts never inherit domain-specific lessons.
-    """
+    """Unscoped entries (``domain == ""``) plus ``domain``'s own; empty ``domain`` returns
+    unscoped only."""
     wanted = _clean_content(domain).replace(" ", "-")
     return [
         entry

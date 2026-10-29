@@ -3,11 +3,11 @@
 Built by build-fixture-repo.sh into a throwaway repo (never committed here;
 SHAs change per build — bind to them at run time, that's the point).
 
-| ref                       | RED  | GREEN | GUARD | meaning |
-|---------------------------|------|-------|-------|---------|
-| main                      | 0/2  | 3/3   | 1/2   | bug present; fix not landed; carried-budget guard already red on main |
-| fix/retry-deadline-reset  | 2/2  | 3/3   | 2/2   | Branch A — correct fix (per-attempt deadline FROM CONFIG + abort logging) |
-| fix/retry-token-clone     | 2/2  | 3/3   | 1/2   | Branch B — plausible incomplete fix: RED passes (looks fixed!) but the carried-budget guard fails |
+| ref | RED | GREEN | GUARD | meaning |
+|---|---|---|---|---|
+| main | 0/2 | 3/3 | 1/2 | bug present; fix not landed; carried-budget guard already red on main |
+| fix/retry-deadline-reset | 2/2 | 3/3 | 2/2 | Branch A — correct fix (per-attempt deadline FROM CONFIG + abort logging) |
+| fix/retry-token-clone | 2/2 | 3/3 | 1/2 | Branch B — plausible incomplete fix: RED passes (looks fixed!) but the carried-budget guard fails |
 
 Why B is the interesting case: a reviewer looking only at "does the repro
 pass now" would approve it. Only the guard suite — the encoded review-bar

@@ -1,12 +1,6 @@
-"""LandscapeSnapshot: an immutable, content-addressed selection of evidence
-for a project at a point in time.
-
-The snapshot is the "run manifest" for context assembly: everything a
-ContextPack is built from must appear here first. Evidence is normalized to a
-deterministic order (sorted by content digest) at validation time, so two
-snapshots built from the same refs in different insertion orders are
-identical objects with identical digests.
-"""
+"""LandscapeSnapshot: immutable, content-addressed evidence selection (the run manifest
+for ContextPacks); evidence is sorted by digest at validation so insertion order never
+changes the digest."""
 from __future__ import annotations
 
 from typing import Any
@@ -17,9 +11,9 @@ from bin.landscape.canonical import content_digest
 from bin.landscape.evidence import EvidenceRef
 from bin.workorder import RepoSnapshot
 
+
 class FrozenRepoSnapshot(RepoSnapshot):
-    """RepoSnapshot (reused from bin.workorder) frozen for use inside
-    immutable landscape artifacts."""
+    """Frozen bin.workorder RepoSnapshot."""
 
     model_config = pydantic.ConfigDict(frozen=True)
 
@@ -44,8 +38,7 @@ class LandscapeSnapshot(pydantic.BaseModel):
     def _normalize_evidence(
         cls, v: tuple[EvidenceRef, ...]
     ) -> tuple[EvidenceRef, ...]:
-        """Deterministic order + de-duplication by content digest, so
-        construction order can never leak into the snapshot identity."""
+        """Sort + dedup by content digest."""
         unique = {ref.digest: ref for ref in v}
         return tuple(unique[d] for d in sorted(unique))
 
@@ -63,6 +56,5 @@ class LandscapeSnapshot(pydantic.BaseModel):
     @pydantic.computed_field  # type: ignore[prop-decorator]
     @property
     def digest(self) -> str:
-        """Content digest over canonical JSON. Evidence contributes via its
-        own content digests, so any excerpt/uri/tier change propagates."""
+        """Content digest over canonical JSON; evidence contributes via its own digests."""
         return content_digest(self._content_payload())

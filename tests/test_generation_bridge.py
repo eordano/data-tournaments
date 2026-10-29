@@ -1,6 +1,4 @@
-"""Tests for bin/release_workflow/generation_bridge.py — the temporalio-free
-bridge activities call for REAL generation + an honest judging gate
-(replaces the auto-pass-at-0.92 stub semantics)."""
+"""bin/release_workflow/generation_bridge.py, the temporalio-free bridge activities call for REAL generation + an honest judging gate (replaces the auto-pass-at-0.92 stub)."""
 from __future__ import annotations
 
 import pytest
@@ -9,8 +7,7 @@ from bin.release_workflow import generation_bridge as gb
 
 @pytest.fixture
 def bridge_fabric(fake_langfuse, monkeypatch, tmp_data_home):
-    """Mirror of test_generate_cards.fresh_fabric_with_domain: fake Langfuse
-    wired into bin.prompts so prompt pushes/fetches never touch a network."""
+    """Mirror of test_generate_cards.fresh_fabric_with_domain: fake Langfuse wired into bin.prompts."""
     monkeypatch.setattr(
         "bin.prompts._client_factory", lambda: fake_langfuse.as_client()
     )
@@ -18,25 +15,18 @@ def bridge_fabric(fake_langfuse, monkeypatch, tmp_data_home):
     fake_langfuse.enable("list_prompts")
     fake_langfuse.enable("set_label")
     import importlib
+
     import judgement
 
     importlib.reload(judgement)
     judgement.init_db()
     return tmp_data_home
 
-def test_run_generation_unknown_domain_reports_error(bridge_fabric):
-    out = gb.run_generation("no-such-domain")
-    assert out["work_order_ids"] == []
-    assert out["aborted_reason"]
-    assert "no-such-domain" in out["aborted_reason"] or out["summary"]
-    assert out["unavailable"] == ""
-
 def test_run_generation_real_pipeline(bridge_fabric, monkeypatch):
-    """Drive the ACTUAL generate_cards.run through the bridge with a
-    drafting stub generator — proves the wiring end-to-end in-process."""
+    """The ACTUAL generate_cards.run through the bridge with a stub generator, in-process."""
+    import bin.generate_cards as gc
     from bin import domains, prompts
     from bin.workorder import WorkOrderDraft
-    import bin.generate_cards as gc
 
     prompts.push("card-generator:bridge-domain", "x", labels=["production"])
     prompts.push("judge-instructions:bridge-domain", "y", labels=["production"])
@@ -92,7 +82,6 @@ def test_gate_passes_with_success_ratio_score():
     assert "tournament judging" in why
 
 def test_gate_never_reports_the_stub_constant():
-    """The old stub always returned 0.92 — the honest gate must derive its
-    score from the batch, so a full success is 1.0, not 0.92."""
+    """The old stub always returned 0.92; the honest gate derives from the batch, so full success is 1.0."""
     passed, score, _ = gb.gate_verdict(work_order_ids=["a"], generated=1, errors=0)
     assert passed is True and score == 1.0

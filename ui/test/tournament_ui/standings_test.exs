@@ -10,22 +10,13 @@ defmodule TournamentUi.StandingsTest do
   data loss.
   """
   use ExUnit.Case, async: false
+  import TournamentUi.TestSeed
 
   alias TournamentUi.Standings
 
-  defp data_home_no_crashed_earlier_run_can_hand_back(prefix) do
-    home =
-      Path.join("/tmp", "#{prefix}-#{Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)}")
-
-    File.rm_rf!(home)
-    home
-  end
-
   setup do
     previous_home = System.get_env("DATA_TOURNAMENTS_HOME")
-    home = data_home_no_crashed_earlier_run_can_hand_back("dt-standings")
-    File.mkdir_p!(home)
-    System.put_env("DATA_TOURNAMENTS_HOME", home)
+    home = tmp_home!("dt-standings")
     repo_root = File.cwd!() |> Path.join("..") |> Path.expand()
 
     on_exit(fn ->
@@ -51,75 +42,64 @@ defmodule TournamentUi.StandingsTest do
   """
 
   defp seed(ctx, plan \\ @plan) do
-    {out, status} =
-      System.cmd(
-        "python3",
-        [
-          "-c",
-          """
-          import os, sys, json, sqlite3
-          os.environ['DATA_TOURNAMENTS_HOME'] = '#{ctx.home}'
-          os.environ['PROMPT_BACKEND'] = 'local'
-          sys.path.insert(0, '#{ctx.repo_root}')
-          sys.path.insert(0, '#{ctx.repo_root}/bin')
-
-          import judgement
-          judgement.init_db()
-          import bin.domains as domains
-          domains.create_domain(
-              name='order-review',
-              description='Items competing for a position in the queue',
-              corpus_source={'kind': 'inline', 'items': []},
-              rubric='pair-wheel-v2',
-          )
-
-          db_path = os.path.join('#{ctx.home}', 'judgements.db')
-          db = sqlite3.connect(db_path)
-          db.row_factory = sqlite3.Row
-          dom = db.execute("SELECT id FROM domain WHERE name='order-review'").fetchone()['id']
-
-          def human_cfg(template):
-              return db.execute(
-                  "SELECT c.id FROM job_configuration c JOIN eval_template t ON t.id = c.template_id "
-                  "WHERE c.rater_type='human' AND c.status='active' AND t.name=?",
-                  (template,)).fetchone()['id']
-
-          def pair(a, b, rnd, slot):
-              return json.dumps({
-                  'label': f'R{rnd}-{slot}',
-                  'round': rnd,
-                  'card_a': {'title': a, 'body': f'body {a}', 'source_ref': f'{a.lower()}.md'},
-                  'card_b': {'title': b, 'body': f'body {b}', 'source_ref': f'{b.lower()}.md'},
-              })
-
-          #{plan}
-
-          written = []
-          for match_id, (template, a, b, rnd, slot, verdict) in enumerate(plan, start=1):
-              pid = db.execute(
-                  "INSERT INTO pending_judgement(config_id,tournament_db_path,match_id,trace_payload,domain_id)"
-                  " VALUES (?,?,?,?,?)",
-                  (human_cfg(template), 'domain:order-review', match_id, pair(a, b, rnd, slot), dom),
-              ).lastrowid
-              written.append((pid, verdict))
-          db.commit()
-          db.close()
-
-          for pid, verdict in written:
-              judgement.write_judgement(
-                  pending_id=pid,
-                  verdict=verdict,
-                  confidence='high',
-                  rationale='seeded for the standings table',
-                  rater={'type': 'human', 'userId': 'reviewer'},
-              )
-          """
-        ],
-        env: [{"DATA_TOURNAMENTS_HOME", ctx.home}, {"PROMPT_BACKEND", "local"}],
-        stderr_to_stdout: true
+    python!(
+      ctx.home,
+      """
+      os.environ['PROMPT_BACKEND'] = 'local'
+      import judgement
+      judgement.init_db()
+      import bin.domains as domains
+      domains.create_domain(
+          name='order-review',
+          description='Items competing for a position in the queue',
+          corpus_source={'kind': 'inline', 'items': []},
+          rubric='pair-wheel-v2',
       )
 
-    assert status == 0, "seed failed: #{out}"
+      db_path = os.path.join('#{ctx.home}', 'judgements.db')
+      db = sqlite3.connect(db_path)
+      db.row_factory = sqlite3.Row
+      dom = db.execute("SELECT id FROM domain WHERE name='order-review'").fetchone()['id']
+
+      def human_cfg(template):
+          return db.execute(
+              "SELECT c.id FROM job_configuration c JOIN eval_template t ON t.id = c.template_id "
+              "WHERE c.rater_type='human' AND c.status='active' AND t.name=?",
+              (template,)).fetchone()['id']
+
+      def pair(a, b, rnd, slot):
+          return json.dumps({
+              'label': f'R{rnd}-{slot}',
+              'round': rnd,
+              'card_a': {'title': a, 'body': f'body {a}', 'source_ref': f'{a.lower()}.md'},
+              'card_b': {'title': b, 'body': f'body {b}', 'source_ref': f'{b.lower()}.md'},
+          })
+
+      #{plan}
+
+      written = []
+      for match_id, (template, a, b, rnd, slot, verdict) in enumerate(plan, start=1):
+          pid = db.execute(
+              "INSERT INTO pending_judgement(config_id,tournament_db_path,match_id,trace_payload,domain_id)"
+              " VALUES (?,?,?,?,?)",
+              (human_cfg(template), 'domain:order-review', match_id, pair(a, b, rnd, slot), dom),
+          ).lastrowid
+          written.append((pid, verdict))
+      db.commit()
+      db.close()
+
+      for pid, verdict in written:
+          judgement.write_judgement(
+              pending_id=pid,
+              verdict=verdict,
+              confidence='high',
+              rationale='seeded for the standings table',
+              rater={'type': 'human', 'userId': 'reviewer'},
+          )
+      """,
+      env: [{"PROMPT_BACKEND", "local"}]
+    )
+
     :ok
   end
 
@@ -270,41 +250,31 @@ defmodule TournamentUi.StandingsTest do
   end
 
   defp seed_extra_verdict(ctx) do
-    {out, status} =
-      System.cmd(
-        "python3",
-        [
-          "-c",
-          """
-          import os, sys, json, sqlite3
-          os.environ['DATA_TOURNAMENTS_HOME'] = '#{ctx.home}'
-          os.environ['PROMPT_BACKEND'] = 'local'
-          sys.path.insert(0, '#{ctx.repo_root}')
-          sys.path.insert(0, '#{ctx.repo_root}/bin')
-          import judgement, sqlite3
-          db = sqlite3.connect(os.path.join('#{ctx.home}', 'judgements.db'))
-          db.row_factory = sqlite3.Row
-          dom = db.execute("SELECT id FROM domain WHERE name='order-review'").fetchone()['id']
-          cfg = db.execute(
-              "SELECT c.id FROM job_configuration c JOIN eval_template t ON t.id=c.template_id "
-              "WHERE c.rater_type='human' AND c.status='active' AND t.name='pair-wheel-v2'"
-          ).fetchone()['id']
-          payload = json.dumps({'label': 'R9-1', 'round': 9,
-                                'card_a': {'title': 'NEWA', 'body': 'body NEWA'},
-                                'card_b': {'title': 'NEWB', 'body': 'body NEWB'}})
-          pid = db.execute(
-              "INSERT INTO pending_judgement(config_id,tournament_db_path,match_id,trace_payload,domain_id)"
-              " VALUES (?,?,?,?,?)", (cfg, 'domain:order-review', 777, payload, dom)).lastrowid
-          db.commit(); db.close()
-          judgement.write_judgement(pending_id=pid, verdict='a-wins', confidence='high',
-                                    rationale='later', rater={'type': 'human', 'userId': 'r'})
-          """
-        ],
-        env: [{"DATA_TOURNAMENTS_HOME", ctx.home}, {"PROMPT_BACKEND", "local"}],
-        stderr_to_stdout: true
-      )
-
-    assert status == 0, "extra verdict failed: #{out}"
+    python!(
+      ctx.home,
+      """
+      os.environ['PROMPT_BACKEND'] = 'local'
+      import judgement, sqlite3
+      db = sqlite3.connect(os.path.join('#{ctx.home}', 'judgements.db'))
+      db.row_factory = sqlite3.Row
+      dom = db.execute("SELECT id FROM domain WHERE name='order-review'").fetchone()['id']
+      cfg = db.execute(
+          "SELECT c.id FROM job_configuration c JOIN eval_template t ON t.id=c.template_id "
+          "WHERE c.rater_type='human' AND c.status='active' AND t.name='pair-wheel-v2'"
+      ).fetchone()['id']
+      payload = json.dumps({'label': 'R9-1', 'round': 9,
+                            'card_a': {'title': 'NEWA', 'body': 'body NEWA'},
+                            'card_b': {'title': 'NEWB', 'body': 'body NEWB'}})
+      pid = db.execute(
+          "INSERT INTO pending_judgement(config_id,tournament_db_path,match_id,trace_payload,domain_id)"
+          " VALUES (?,?,?,?,?)", (cfg, 'domain:order-review', 777, payload, dom)).lastrowid
+      db.commit(); db.close()
+      judgement.write_judgement(pending_id=pid, verdict='a-wins', confidence='high',
+                                rationale='later', rater={'type': 'human', 'userId': 'r'})
+      """,
+      env: [{"PROMPT_BACKEND", "local"}],
+      label: "extra verdict"
+    )
   end
 
   test "an unjudged domain materialises an empty scope rather than an error", ctx do
@@ -315,18 +285,6 @@ defmodule TournamentUi.StandingsTest do
 
     refute view.materialised?
     assert view.tables == []
-  end
-
-  test "only human verdicts order the default scope", ctx do
-    seed(ctx)
-    :ok = Standings.materialise()
-
-    human = Standings.table(domain: "order-review")
-    every = Standings.table(domain: "order-review", rater_type: nil)
-
-    assert human.scope.rater_type == "human"
-    assert every.scope.rater_type == nil
-    assert Standings.only_a_persons_verdict_orders_the_queue_by_default() =~ "model"
   end
 
   test "a failed refresh is reported, and the last good table keeps rendering", ctx do

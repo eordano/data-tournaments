@@ -1,6 +1,4 @@
-"""End-to-end smoke test against real langfuse.example.com + llm.example.com.
-
-Skipped unless RUN_LIVE_TESTS=1. Run before declaring v1 done::
+"""Live smoke against real langfuse.example.com + llm.example.com, skipped unless RUN_LIVE_TESTS=1:
 
     RUN_LIVE_TESTS=1 nix develop --command pytest tests/test_e2e_live.py -v -s
 """
@@ -34,8 +32,7 @@ def test_can_push_and_get_a_prompt(monkeypatch, tmp_path):
     print(f"[e2e] pushed {TEST_PROMPT_NAME} v{v}")
 
 def test_full_loop_judge_optimize_promote(monkeypatch, tmp_path):
-    """Push baseline → seed fabric with synthetic human verdicts → run GEPA →
-    candidate appears in Langfuse → promote → production label moves."""
+    """Push baseline -> seed synthetic human verdicts -> GEPA -> candidate in Langfuse -> promote -> production label moves."""
     home = tmp_path / "dt"
     home.mkdir()
     monkeypatch.setenv("DATA_TOURNAMENTS_HOME", str(home))
@@ -44,6 +41,7 @@ def test_full_loop_judge_optimize_promote(monkeypatch, tmp_path):
         sys.modules.pop(mod, None)
 
     import judgement
+
     from bin import optimize, prompts
 
     judgement.init_db()

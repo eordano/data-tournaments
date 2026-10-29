@@ -1,79 +1,66 @@
 #!/usr/bin/env python3
-"""Fail-closed ship gateway for fix branches (wave-10 V3).
+"""Fail-closed ship gateway: the ONLY path from a fix branch to the release workflow.
+Repo and commit DERIVE from the branch record (never caller-supplied).
 
-Closes the SHIP BYPASS hole: the generic release client starts a workflow
-for ANY commit passed positionally — nothing there enforces "only the
-approved branch at its exact tested SHA ships". This gateway is the ONLY
-sanctioned path from a fix branch to the release workflow, and it NEVER
-accepts a caller-supplied commit: repo and commit DERIVE from the branch
-record (repo = basename of the registered repo_path, commit = the current
-head_sha).
+ship_branch raises ShipRefused (``.reason`` code) unless every gate holds: refresh_head()
+first ('stale'); status exactly 'approved' ('failed' | 'stale' | 'rejected' |
+'already-shipped' | 'not-approved'); latest approving review's tested_sha == head_sha
+('approval-not-current'); a PASSED validation at the current head
+('no-passing-validation'). On acceptance it shells out to
+the immutable Nix-store ``data-tournaments-release-client`` closure; temporalio is never
+imported here and there is no caller-controlled command override. The exact request and a
+``launching`` event are committed with status ``shipping`` BEFORE that call. Retries
+re-adopt the same deterministic Temporal workflow id; a completed launch is never run twice.
 
-ship_branch(fix_branch_id, requested_by=...) refuses — ShipRefused with a
-machine-readable ``.reason`` code — unless EVERY gate holds:
+sync_completion projects the workflow_run outcome: 'done' -> 'shipped', 'rolled-back' ->
+'rolled-back', 'running' -> no change, no row -> error dict. A rolled-back branch needs a
+FRESH validation and approving review at the current head, newer than the last ship
+record ('ship-in-progress' while in flight, 'rolled-back' until then).
+refusal_matrix returns every gate with its pass/fail.
 
-* head-current      refresh_head() is called FIRST; a moved tip means the
-                    record is stale → refuse (code 'stale').
-* status-approved   fix_branch.status must be exactly 'approved'
-                    (codes: 'failed', 'stale', 'rejected',
-                    'already-shipped', 'not-approved').
-* approval-current  the LATEST approving review's tested_sha must equal
-                    the current head_sha (code 'approval-not-current').
-* validation-passed a PASSED validation bound to the current head must
-                    exist (code 'no-passing-validation').
-
-On acceptance it shells out to the release client
-(``python3 -m bin.release_workflow.client start <repo> <sha> ...``,
-overridable via ``client_cmd`` or $BRANCH_SHIP_CLIENT_CMD) — never imports
-temporalio — and, once the client accepted the start, sets the branch to
-'shipping' and appends one immutable fix_branch_ship row recording the
-started workflow_id (wave-11 W2: 'shipped' means release-COMPLETED).
-
-sync_completion(fix_branch_id) projects the recorded workflow's
-workflow_run outcome back onto the branch: 'done' -> 'shipped',
-'rolled-back' -> 'rolled-back', still 'running' -> no change, no
-workflow_run row -> honest error dict, no change.
-
-Re-ship semantics: a rolled-back branch may NOT ship again on the old
-approval — it needs a FRESH validation and a FRESH approving review at
-the current head, both NEWER than the last ship record (codes:
-'ship-in-progress' while a ship is in flight, 'rolled-back' until fresh
-evidence exists).
-
-refusal_matrix(fix_branch_id) returns every gate with its current
-pass/fail — the evidence package for "why did/didn't this ship".
-
-CLI:
-  branch_ship.py ship  --id N --requested-by WHO [--project P --domain D]
-                       [--repo-name ORG/REPO]
-  branch_ship.py sync  --id N        # project workflow_run -> fix_branch
-  branch_ship.py check --id N        # prints the refusal matrix JSON
+CLI: ship --id N --requested-by WHO [--project P --domain D] [--repo-name ORG/REPO];
+sync --id N; check --id N.
 """
 from __future__ import annotations
 
-import argparse
+import hashlib
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Optional
+from urllib.parse import urlsplit
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from bin import fix_branches  # noqa: E402
+from bin import dbutil, fix_branches, gitutil, ship_completion, ship_state
+from bin.cliutil import subcommands
+from bin.operator_identity import (
+    authoritative_actor as _authoritative_actor,
+)
+from bin.operator_identity import (
+    identity_source as _identity_source,
+)
+from bin.release_workflow.models import (
+    DEFAULT_APPROVAL_TIMEOUT_SECONDS,
+    DEFAULT_MONITOR_WINDOW_SECONDS,
+    DEFAULT_RELEASE_TASK_QUEUE,
+    RELEASE_LAUNCH_CONTRACT_VERSION,
+    RELEASE_START_RESULT_PREFIX,
+    RELEASE_START_RESULT_VERSION,
+    validate_repo_key,
+)
 
-DEFAULT_CLIENT_CMD = "python3 -m bin.release_workflow.client"
-CLIENT_CMD_ENV = "BRANCH_SHIP_CLIENT_CMD"
+RELEASE_CLIENT_EXECUTABLE = "data-tournaments-release-client"
+
+
 
 class ShipRefused(Exception):
-    """The gateway refused to ship. ``.reason`` is a machine-readable code:
-    'stale' | 'failed' | 'rejected' | 'already-shipped' | 'not-approved' |
-    'ship-in-progress' | 'rolled-back' | 'approval-not-current' |
-    'no-passing-validation'."""
+    """``.reason``: 'stale' | 'failed' | 'rejected' | 'already-shipped' | 'not-approved' | 'ship-in-progress' | 'rolled-back' | 'approval-not-current' | 'no-passing-validation'."""
 
     def __init__(self, reason: str, detail: str):
         self.reason = reason
@@ -81,15 +68,23 @@ class ShipRefused(Exception):
         super().__init__(f"[{reason}] {detail}")
 
 class ShipClientError(Exception):
-    """The release client exited nonzero — the ship did NOT happen."""
+    """Release client exited nonzero; the ship did NOT happen."""
 
-def _latest_approval(branch: dict) -> Optional[dict]:
+def _latest_approval(branch: dict) -> dict | None:
     approvals = [r for r in branch["reviews"] if r["decision"] == "approve"]
     return approvals[-1] if approvals else None
 
-def _evaluate(fix_branch_id: int) -> dict:
-    """Refresh the head FIRST (a moved tip must be seen, not assumed),
-    then evaluate every ship gate against the refreshed record."""
+_STATUS_REASON = {
+    "stale": "stale",
+    "failed": "failed",
+    "rejected": "rejected",
+    "shipped": "already-shipped",
+    "shipping": "ship-in-progress",
+    "rolled-back": "rolled-back",
+}
+
+def refusal_matrix(fix_branch_id: int) -> dict:
+    """Refresh the head FIRST, then evaluate every ship gate with its current pass/fail."""
     branch = fix_branches.refresh_head(fix_branch_id)
     status = branch["status"]
     head_sha = branch["head_sha"]
@@ -120,25 +115,16 @@ def _evaluate(fix_branch_id: int) -> dict:
         "approval-fresh": approval_fresh and validation_fresh,
     }
 
-    reason: Optional[str] = None
-    if status == "stale":
-        reason = "stale"
-    elif status in ("failed", "rejected"):
-        reason = status
-    elif status == "shipped":
-        reason = "already-shipped"
-    elif status == "shipping":
-        reason = "ship-in-progress"
-    elif status == "rolled-back":
-        reason = "rolled-back"
-    elif status != "approved":
-        reason = "not-approved"
-    elif not gates["approval-current"]:
-        reason = "approval-not-current"
-    elif not gates["validation-passed"]:
-        reason = "no-passing-validation"
-    elif not gates["approval-fresh"]:
-        reason = "rolled-back"
+    reason = _STATUS_REASON.get(status)
+    if reason is None:
+        if status != "approved":
+            reason = "not-approved"
+        elif not gates["approval-current"]:
+            reason = "approval-not-current"
+        elif not gates["validation-passed"]:
+            reason = "no-passing-validation"
+        elif not gates["approval-fresh"]:
+            reason = "rolled-back"
 
     return {
         "fix_branch_id": fix_branch_id,
@@ -155,224 +141,406 @@ def _evaluate(fix_branch_id: int) -> dict:
         "last_ship": last_ship,
     }
 
-def refusal_matrix(fix_branch_id: int) -> dict:
-    """Every ship gate with its current pass/fail (evidence package)."""
-    return _evaluate(fix_branch_id)
-
-def _repo_name_from_origin_url(url: str) -> Optional[str]:
-    """'<org>/<repo>' parsed from a git remote URL, else None.
-
-    Handles https://host/org/repo(.git), ssh://git@host/org/repo(.git),
-    and scp-like git@host:org/repo(.git).
-    """
-    url = url.strip()
-    if not url:
+def _repo_name_from_origin_url(url: str) -> str | None:
+    """Return normalized owner/repo from one supported Git-origin URL."""
+    if not isinstance(url, str):
         return None
-    if "://" not in url and ":" in url:
-        url = url.split(":", 1)[1]
+    raw = url.strip()
+    if (
+        not raw
+        or "\x00" in raw
+        or len(raw) > 4096
+        or any(character.isspace() for character in raw)
+    ):
+        return None
+
+    if "://" in raw:
+        try:
+            parsed = urlsplit(raw)
+            hostname = parsed.hostname
+        except ValueError:
+            return None
+        if (
+            parsed.scheme.lower() not in {"https", "ssh"}
+            or not hostname
+            or parsed.query
+            or parsed.fragment
+            or parsed.password is not None
+        ):
+            return None
+        path = parsed.path
     else:
-        if "://" in url:
-            rest = url.split("://", 1)[1]
-            url = rest.split("/", 1)[1] if "/" in rest else ""
-    url = url.strip("/")
-    if url.endswith(".git"):
-        url = url[: -len(".git")]
-    parts = [p for p in url.split("/") if p]
-    if len(parts) >= 2:
-        return "/".join(parts[-2:])
-    return None
+        if ":" not in raw:
+            return None
+        remote, path = raw.split(":", 1)
+        if not remote or "/" in remote or "\\" in remote:
+            return None
+
+    if "%" in path or "\\" in path:
+        return None
+    parts = path.strip("/").split("/")
+    if len(parts) != 2 or any(not part for part in parts):
+        return None
+    owner, repository = (part.lower() for part in parts)
+    repository = repository.removesuffix(".git")
+    if not repository:
+        return None
+    try:
+        return validate_repo_key(f"{owner}/{repository}")
+    except (TypeError, ValueError):
+        return None
 
 def derive_repo_name(repo_path: str) -> str:
-    """Canonical repo identity: '<org>/<repo>' from the 'origin' remote URL
-    when one exists, else the clone directory's basename."""
-    proc = subprocess.run(
-        ["git", "-C", str(repo_path), "remote", "get-url", "origin"],
-        capture_output=True,
-        text=True,
-        env={**os.environ,
-             "GIT_CONFIG_GLOBAL": "/dev/null",
-             "GIT_CONFIG_SYSTEM": "/dev/null"},
-    )
-    if proc.returncode == 0:
-        parsed = _repo_name_from_origin_url(proc.stdout)
-        if parsed:
-            return parsed
-    return Path(repo_path).name
+    """Return the canonical owner/repository key bound to origin."""
+    try:
+        url = gitutil.git(repo_path, "remote", "get-url", "origin")
+    except ValueError as exc:
+        raise ValueError(
+            "canonical repo_key requires an origin remote"
+        ) from exc
+    repo_key = _repo_name_from_origin_url(url)
+    if repo_key is None:
+        raise ValueError("origin remote does not contain a canonical repo_key")
+    return validate_repo_key(repo_key)
+
+_ALLOWED_EXTRA_ARGS = {"--approval-timeout", "--monitor-window"}
+
+
+def _validated_extra_args(extra_args: list[str]) -> dict[str, float]:
+    """Normalize bounded release tuning flags; reject control-plane overrides."""
+    result = {
+        "--approval-timeout": float(DEFAULT_APPROVAL_TIMEOUT_SECONDS),
+        "--monitor-window": float(DEFAULT_MONITOR_WINDOW_SECONDS),
+    }
+    seen: set[str] = set()
+    index = 0
+    while index < len(extra_args):
+        flag = extra_args[index]
+        if flag not in _ALLOWED_EXTRA_ARGS or flag in seen:
+            raise ValueError(
+                "extra_args may contain each of --approval-timeout and "
+                "--monitor-window at most once"
+            )
+        if index + 1 >= len(extra_args):
+            raise ValueError(f"{flag} requires a value")
+        value = extra_args[index + 1]
+        try:
+            seconds = float(value)
+        except (TypeError, ValueError):
+            raise ValueError(f"{flag} must be a positive number") from None
+        if not 0 < seconds <= 31_536_000:
+            raise ValueError(f"{flag} must be between 0 and 31536000 seconds")
+        result[flag] = seconds
+        seen.add(flag)
+        index += 2
+    return result
+
+
+def _client_artifacts(argv: list[str]) -> list[Path]:
+    """Return executable/source artifacts whose bytes define this client."""
+    artifacts = [Path(argv[0])]
+    for token in argv[1:]:
+        candidate = Path(token)
+        if not candidate.is_absolute():
+            candidate = _REPO_ROOT / candidate
+        if candidate.is_file():
+            artifacts.append(candidate.resolve())
+    if "-m" in argv:
+        module_index = argv.index("-m") + 1
+        if module_index >= len(argv):
+            raise ValueError("release client -m requires a module")
+        module_path = Path(*argv[module_index].split("."))
+        candidates = (
+            _REPO_ROOT / module_path.with_suffix(".py"),
+            _REPO_ROOT / module_path / "__main__.py",
+        )
+        source = next((path for path in candidates if path.is_file()), None)
+        if source is None:
+            raise ValueError(
+                f"release client module {argv[module_index]!r} is not local"
+            )
+        artifacts.append(source.resolve())
+        artifacts.extend(sorted(source.parent.glob("*.py")))
+    return list(dict.fromkeys(artifacts))
+
+
+def _client_artifact_digest(argv: list[str]) -> str:
+    """Hash normalized argv plus every executable/source artifact it names."""
+    if not argv or not all(isinstance(value, str) for value in argv):
+        raise ValueError("release client argv must be a non-empty string list")
+    digest = hashlib.sha256()
+    digest.update(json.dumps(argv, separators=(",", ":")).encode())
+    for artifact in _client_artifacts(argv):
+        if not artifact.is_file():
+            raise ValueError(f"release client artifact is missing: {artifact}")
+        digest.update(b"\0artifact\0")
+        digest.update(str(artifact).encode())
+        digest.update(b"\0")
+        with artifact.open("rb") as source:
+            for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _release_client_command() -> str:
+    """Resolve the one production client from its immutable Nix closure."""
+    executable = shutil.which(RELEASE_CLIENT_EXECUTABLE)
+    if executable is None:
+        raise ValueError(
+            f"release client executable is unavailable: {RELEASE_CLIENT_EXECUTABLE}"
+        )
+    resolved = Path(executable).resolve(strict=True)
+    try:
+        resolved.relative_to("/nix/store")
+    except ValueError:
+        raise ValueError(
+            "release client executable must resolve inside /nix/store"
+        ) from None
+    return shlex.quote(str(resolved))
+
+
+def _normalized_client_contract(command: str) -> tuple[list[str], str]:
+    """Resolve a client command and bind the exact executable/source bytes."""
+    argv = shlex.split(command)
+    if not argv:
+        raise ValueError("release client command must be non-empty")
+    executable = shutil.which(argv[0])
+    if executable is None:
+        raise ValueError(f"release client executable is unavailable: {argv[0]}")
+    argv[0] = str(Path(executable).resolve(strict=True))
+    return argv, _client_artifact_digest(argv)
+
+
+def _parse_start_result(output: str, *, expected_workflow_id: str) -> dict:
+    """Parse the trusted client's sole versioned start-result record."""
+    records = [
+        line[len(RELEASE_START_RESULT_PREFIX) :]
+        for line in output.splitlines()
+        if line.startswith(RELEASE_START_RESULT_PREFIX)
+    ]
+    if len(records) != 1:
+        raise ValueError("release client must emit exactly one start-result record")
+    try:
+        result = json.loads(records[0])
+    except json.JSONDecodeError as exc:
+        raise ValueError("release client start-result is not valid JSON") from exc
+    if not isinstance(result, dict) or set(result) != {
+        "version",
+        "outcome",
+        "workflow_id",
+        "temporal_run_id",
+    }:
+        raise ValueError("release client start-result has an invalid shape")
+    if type(result["version"]) is not int or result["version"] != RELEASE_START_RESULT_VERSION:
+        raise ValueError("release client start-result version is unsupported")
+    if result["outcome"] not in ("started", "already-started"):
+        raise ValueError("release client start-result outcome is invalid")
+    if result["workflow_id"] != expected_workflow_id:
+        raise ValueError(
+            f"release client returned workflow {result['workflow_id']!r}, "
+            f"expected {expected_workflow_id!r}"
+        )
+    temporal_run_id = result["temporal_run_id"]
+    if (
+        not isinstance(temporal_run_id, str)
+        or temporal_run_id != temporal_run_id.strip()
+        or not temporal_run_id
+        or len(temporal_run_id) > 1024
+        or "\x00" in temporal_run_id
+    ):
+        raise ValueError("release client returned an invalid Temporal run id")
+    return result
+
 
 def ship_branch(
     fix_branch_id: int,
     *,
-    requested_by: str,
+    requested_by: str | None,
     project: str = "",
     domain: str = "",
-    repo_name: Optional[str] = None,
-    client_cmd: Optional[str] = None,
-    extra_args: Optional[list[str]] = None,
+    repo_name: str | None = None,
+    extra_args: list[str] | None = None,
 ) -> dict:
-    """Ship an approved fix branch through the release client.
+    """Durably claim, then idempotently start one exact release workflow."""
+    tuning = _validated_extra_args(list(extra_args or []))
+    requested_by = _authoritative_actor(requested_by, action="branch ship")
+    identity_source = _identity_source()
+    task_queue = os.environ.get("RELEASE_TASK_QUEUE", DEFAULT_RELEASE_TASK_QUEUE)
+    with ship_state.launch_lock(fix_branch_id):
+        branch = fix_branches.refresh_head(fix_branch_id)
+        client_argv = None
+        client_artifact_digest = None
+        if branch["status"] == "approved":
+            client_argv, client_artifact_digest = _normalized_client_contract(
+                _release_client_command()
+            )
+        derived_repo_key = derive_repo_name(branch["repo_path"])
+        if repo_name is not None and validate_repo_key(repo_name) != derived_repo_key:
+            raise ValueError(
+                "repo_name does not match the branch repository origin"
+            )
+        repo = derived_repo_key
+        try:
+            claim = ship_state.claim_launch(
+                fix_branch_id,
+                requested_by=requested_by,
+                identity_source=identity_source,
+                repo=repo,
+                project=project,
+                domain=domain,
+                approval_timeout_seconds=tuning["--approval-timeout"],
+                monitor_window_seconds=tuning["--monitor-window"],
+                task_queue=task_queue,
+                client_contract_version=RELEASE_LAUNCH_CONTRACT_VERSION,
+                client_argv=client_argv,
+                client_artifact_digest=client_artifact_digest,
+            )
+        except ship_state.ShipStateRefused as exc:
+            raise ShipRefused(exc.reason, exc.detail) from None
 
-    Fail-closed: raises ShipRefused (machine-readable ``.reason``) unless
-    every gate passes. The commit is NEVER caller-supplied — repo name and
-    SHA derive from the branch record (``repo_name`` may override the
-    derived identity; default is '<org>/<repo>' from the clone's 'origin'
-    remote, falling back to the directory basename). Returns
-    {'workflow_id', 'head_sha', 'repo', 'ship_id', 'argv', 'output'} and
-    sets the branch to 'shipping' — 'shipped' is reserved for a COMPLETED
-    release, projected by sync_completion.
-    """
-    ev = _evaluate(fix_branch_id)
-    if not ev["ship_allowed"]:
-        raise ShipRefused(
-            ev["refusal_reason"],
-            f"fix_branch {fix_branch_id} ({ev['branch_name']}) status="
-            f"{ev['status']} head={ev['head_sha'][:12]} gates="
-            f"{ev['gates']}",
+        request = claim["request"]
+        repo = request["repo"]
+        head_sha = claim["head_sha"]
+        workflow_id = claim["workflow_id"]
+        if not claim["should_launch"]:
+            return {
+                "workflow_id": workflow_id,
+                "head_sha": head_sha,
+                "repo": repo,
+                "ship_id": claim["ship_id"],
+                "attempt_no": claim["attempt_no"],
+                "recovered": True,
+                "temporal_run_id": claim["temporal_run_id"],
+                "argv": [],
+                "output": f"already launched {workflow_id}",
+            }
+
+        persisted_client_argv = request["client_argv"]
+        try:
+            current_digest = _client_artifact_digest(persisted_client_argv)
+        except (OSError, ValueError) as exc:
+            detail = f"persisted release client contract is unavailable: {exc}"
+            ship_state.finish_launch(claim, state="failed", detail=detail)
+            raise ShipClientError(detail) from None
+        if current_digest != request["client_artifact_digest"]:
+            detail = "persisted release client artifacts changed after durable claim"
+            ship_state.finish_launch(claim, state="failed", detail=detail)
+            raise ShipClientError(detail)
+
+        argv = persisted_client_argv + [
+            "start",
+            repo,
+            head_sha,
+            "--project", request["project"],
+            "--domain", request["domain"],
+            "--requested-by", request["requested_by"],
+            "--idempotent",
+            "--launch-generation", request["launch_generation"],
+            "--approval-timeout", str(request["approval_timeout_seconds"]),
+            "--monitor-window", str(request["monitor_window_seconds"]),
+            "--task-queue", request["task_queue"],
+        ]
+
+        try:
+            proc = subprocess.run(
+                argv,
+                capture_output=True,
+                text=True,
+                cwd=str(_REPO_ROOT),
+                check=False,
+                timeout=120,
+            )
+        except subprocess.TimeoutExpired as exc:
+            detail = f"release client timed out after 120s: {exc}"
+            ship_state.finish_launch(claim, state="failed", detail=detail)
+            raise ShipClientError(detail) from None
+        except OSError as exc:
+            detail = f"release client failed to start: {exc}"
+            ship_state.finish_launch(claim, state="failed", detail=detail)
+            raise ShipClientError(detail) from None
+
+        output = proc.stdout + (("\n" + proc.stderr) if proc.stderr else "")
+        if proc.returncode != 0:
+            detail = (
+                f"release client exited {proc.returncode} for fix_branch "
+                f"{fix_branch_id} ({repo}@{head_sha[:12]}): {output.strip()}"
+            )
+            ship_state.finish_launch(claim, state="failed", detail=detail)
+            raise ShipClientError(detail)
+
+        try:
+            start_result = _parse_start_result(
+                output, expected_workflow_id=workflow_id
+            )
+        except ValueError as exc:
+            detail = f"release client returned no valid execution identity: {exc}"
+            ship_state.finish_launch(claim, state="failed", detail=detail)
+            raise ShipClientError(detail)
+
+        if start_result["outcome"] == "already-started" and not claim["recovered"]:
+            detail = (
+                "initial release launch collided with an existing Temporal workflow"
+            )
+            ship_state.finish_launch(claim, state="failed", detail=detail)
+            raise ShipClientError(detail)
+
+        ship_state.finish_launch(
+            claim,
+            state="launched",
+            detail=output.strip(),
+            workflow_id=start_result["workflow_id"],
+            temporal_run_id=start_result["temporal_run_id"],
         )
-
-    repo = repo_name or derive_repo_name(ev["repo_path"])
-    head_sha = ev["head_sha"]
-
-    cmd = client_cmd or os.environ.get(CLIENT_CMD_ENV) or DEFAULT_CLIENT_CMD
-    argv = shlex.split(cmd) + [
-        "start",
-        repo,
-        head_sha,
-        "--project", project,
-        "--domain", domain,
-        "--requested-by", requested_by,
-    ] + list(extra_args or [])
-
-    proc = subprocess.run(
-        argv,
-        capture_output=True,
-        text=True,
-        cwd=str(_REPO_ROOT),
-    )
-    output = proc.stdout + (("\n" + proc.stderr) if proc.stderr else "")
-    if proc.returncode != 0:
-        raise ShipClientError(
-            f"release client exited {proc.returncode} for fix_branch "
-            f"{fix_branch_id} ({repo}@{head_sha[:12]}): "
-            f"{output.strip()}"
-        )
-
-    workflow_id = None
-    for line in output.splitlines():
-        if line.startswith("started "):
-            workflow_id = line[len("started "):].strip()
-    if workflow_id is None:
-        workflow_id = f"release:{repo}:{head_sha}"
-
-    ship_id = fix_branches.mark_shipping(
-        fix_branch_id,
-        workflow_id=workflow_id,
-        tested_sha=head_sha,
-        requested_by=requested_by,
-        approval_review_id=ev["approval_review_id"],
-        validation_id=ev["validation_id"],
-    )
-
-    return {
-        "workflow_id": workflow_id,
-        "head_sha": head_sha,
-        "repo": repo,
-        "ship_id": ship_id,
-        "argv": argv,
-        "output": output,
-    }
-
-def sync_completion(fix_branch_id: int) -> dict:
-    """Project the recorded release workflow's outcome onto the branch.
-
-    Reads the workflow_run row(s) for the workflow_id recorded by the last
-    ship from the SAME judgements.db:
-
-    * 'done'        -> fix_branch 'shipped' (release completed)
-    * 'rolled-back' -> fix_branch 'rolled-back'
-    * still 'running' (or any non-terminal) -> no change
-    * no workflow_run row -> honest {'error': ...} dict, no change
-
-    Returns {'fix_branch_id', 'workflow_id', 'workflow_status',
-    'fix_branch_status', 'changed'} or an error dict.
-    """
-    from bin import workflow_runs
-
-    branch = fix_branches.get_branch(fix_branch_id)
-    last_ship = fix_branches.latest_ship(fix_branch_id)
-    if last_ship is None:
         return {
-            "error": f"fix_branch {fix_branch_id} has no ship record — "
-                     "nothing to sync",
-            "fix_branch_id": fix_branch_id,
-            "changed": False,
-        }
-    workflow_id = last_ship["workflow_id"]
-    runs = workflow_runs.get_by_workflow_id(workflow_id)
-    if not runs:
-        return {
-            "error": f"no workflow_run row for workflow_id {workflow_id!r} "
-                     f"(fix_branch {fix_branch_id}) — the release "
-                     "projection has not landed; nothing changed",
-            "fix_branch_id": fix_branch_id,
             "workflow_id": workflow_id,
-            "changed": False,
+            "temporal_run_id": start_result["temporal_run_id"],
+            "head_sha": head_sha,
+            "repo": repo,
+            "ship_id": claim["ship_id"],
+            "attempt_no": claim["attempt_no"],
+            "recovered": claim["recovered"],
+            "argv": argv,
+            "output": output,
         }
-    run_status = runs[0]["status"]
 
-    outcome = {"done": "shipped", "rolled-back": "rolled-back"}.get(run_status)
-    changed = False
-    if outcome is not None and branch["status"] == "shipping":
-        fix_branches.set_ship_outcome(fix_branch_id, outcome)
-        changed = True
+def sync_completion(
+    fix_branch_id: int, *, actor: str | None = None
+) -> dict:
+    """Atomically project the latest exact launched Temporal run and provenance."""
+    principal = _authoritative_actor(actor, action="branch ship completion")
+    source = _identity_source()
+    with ship_state.launch_lock(fix_branch_id):
+        branch = fix_branches.get_branch(fix_branch_id)
+        try:
+            return ship_completion.project_completion(
+                fix_branch_id,
+                expected_head=branch["head_sha"],
+                actor=principal,
+                identity_source=source,
+            )
+        except ship_completion.CompletionRefused as exc:
+            raise ShipRefused(exc.reason, exc.detail) from None
 
-    return {
-        "fix_branch_id": fix_branch_id,
-        "workflow_id": workflow_id,
-        "workflow_status": run_status,
-        "fix_branch_status": fix_branches.get_branch(fix_branch_id)["status"],
-        "changed": changed,
-    }
-
-def main(argv: Optional[list[str]] = None) -> int:
-    p = argparse.ArgumentParser(
-        prog="branch_ship.py",
-        description="Fail-closed ship gateway for approved fix branches.",
-    )
-    sub = p.add_subparsers(dest="cmd", required=True)
-
-    sp = sub.add_parser("ship", help="ship an approved branch (fail-closed)")
-    sp.add_argument("--id", type=int, required=True)
-    sp.add_argument("--requested-by", required=True)
-    sp.add_argument("--project", default="")
-    sp.add_argument("--domain", default="")
-    sp.add_argument(
-        "--repo-name", default=None,
-        help="canonical repo identity (default: '<org>/<repo>' from the "
-             "clone's 'origin' remote, else the directory basename)",
-    )
-
-    sp = sub.add_parser(
-        "sync", help="project the release workflow outcome onto the branch"
-    )
-    sp.add_argument("--id", type=int, required=True)
-
-    sp = sub.add_parser("check", help="print the refusal matrix JSON")
-    sp.add_argument("--id", type=int, required=True)
-
-    args = p.parse_args(argv)
-
-    def _print(obj: Any) -> None:
-        print(json.dumps(obj, indent=2, default=str))
-
+def main(argv: list[str] | None = None) -> int:
+    ident = ("--id", {"type": int, "required": True})
+    args = subcommands("Fail-closed ship gateway for approved fix branches.", [
+        ("ship", [ident, "--requested-by", ("--project", {"default": ""}), ("--domain", {"default": ""}),
+                  ("--repo-name", {"default": None,
+                                   "help": "canonical repo identity assertion; it must equal the "
+                                           "clone's origin owner/repository key)"})],
+         "ship an approved branch (fail-closed)"),
+        ("sync", [ident], "project the release workflow outcome onto the branch"),
+        ("check", [ident], "print the refusal matrix JSON"),
+    ], prog="branch_ship.py").parse_args(argv)
     if args.cmd == "check":
-        _print(refusal_matrix(args.id))
+        dbutil.print_json(refusal_matrix(args.id))
         return 0
     if args.cmd == "sync":
         res = sync_completion(args.id)
-        _print(res)
+        dbutil.print_json(res)
         return 1 if "error" in res else 0
     try:
-        _print(
+        dbutil.print_json(
             ship_branch(
                 args.id,
                 requested_by=args.requested_by,
@@ -383,10 +551,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         )
         return 0
     except ShipRefused as exc:
-        _print({"refused": exc.reason, "detail": exc.detail})
+        dbutil.print_json({"refused": exc.reason, "detail": exc.detail})
         return 1
     except ShipClientError as exc:
-        _print({"error": str(exc)})
+        dbutil.print_json({"error": str(exc)})
         return 2
 
 if __name__ == "__main__":

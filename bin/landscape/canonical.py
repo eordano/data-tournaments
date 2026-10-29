@@ -1,10 +1,5 @@
-"""Canonical JSON serialization + content digests.
-
-One canonical form for all landscape artifacts: JSON with sorted keys and no
-whitespace variance, hashed with SHA-256. Two payloads with identical content
-therefore always produce identical digests, independent of dict insertion
-order or formatting.
-"""
+"""Canonical JSON (sorted keys, no whitespace variance) + SHA-256 digests for all
+landscape artifacts."""
 from __future__ import annotations
 
 import hashlib
@@ -13,8 +8,7 @@ from typing import Any
 
 
 def canonical_json(payload: Any) -> str:
-    """Deterministic JSON: sorted keys, compact separators, no ASCII escaping
-    variance (unicode passes through as-is)."""
+    """Sorted keys, compact separators, unicode unescaped."""
     return json.dumps(
         payload,
         sort_keys=True,

@@ -1,25 +1,14 @@
 #!/usr/bin/env python3
 """Pack-assembly pipeline: project -> evidence -> snapshot -> role packs.
 
-Reads a project and its active sources from the catalog, dispatches each
-source to the adapter registry (git sources -> git_local; sources whose kind
-has no usable adapter are SKIPPED with an explicit note — never silently),
-assembles an immutable LandscapeSnapshot, then persists everything through
-bin.catalog in citation order: evidence refs (with their source_id) ->
-snapshot row -> snapshot_evidence links -> one ContextPack per requested
-role (build_pack is the only sanctioned projection).
+Sources with no usable adapter are SKIPPED with a note, never silently. Persists via
+bin.catalog in citation order: evidence refs (with source_id) -> snapshot row ->
+snapshot_evidence links -> one ContextPack per role (build_pack). Idempotent:
+content-addressed digests, duplicate-tolerant inserts.
 
-Idempotent by construction: all artifacts are content-addressed and the
-catalog inserts are duplicate-tolerant, so re-assembling identical content
-reuses the same digests without duplicating rows.
-
-CLI (mirrors bin/domains.py argparse conventions; machine line follows the
-DRAFT_JSON convention of domain_builder_cli.py):
-
-    python3 bin/assemble_pack.py --project NAME --objective TEXT \\
-        [--roles creator,judge] [--limit-files N] [--max-commits N]
-
-Prints a human summary, then a final ``PACK_JSON: {...}`` line.
+CLI: python3 bin/assemble_pack.py --project NAME --objective TEXT
+[--roles creator,judge] [--limit-files N] [--max-commits N]; prints a summary, then a
+final ``PACK_JSON: {...}`` line.
 """
 from __future__ import annotations
 
@@ -27,41 +16,30 @@ import argparse
 import json
 import sys
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Sequence
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from bin import catalog  # noqa: E402
-from bin.landscape import (  # noqa: E402
-    ContextPack,
-    EvidenceRef,
-    LandscapeSnapshot,
-    Role,
-    build_pack,
-)
-from bin.landscape.adapters import assemble_snapshot, get_adapter  # noqa: E402
-from bin.workorder import capture_repo_snapshot  # noqa: E402
+from bin import catalog
+from bin.landscape import EvidenceRef, LandscapeSnapshot, Role, build_pack
+from bin.landscape.adapters import assemble_snapshot, get_adapter
+from bin.workorder import capture_repo_snapshot
 
 _KIND_TO_ADAPTER = {
     "git": "git_local",
+    "git-local": "git_local",
     "git_local": "git_local",
     "github": "github_api",
     "github_api": "github_api",
 }
 
 def _frozen_refs_for_source(source: dict) -> list[EvidenceRef]:
-    """Rebuild EvidenceRef models from a source's frozen evidence_ref rows.
-
-    Wave-9 L2: intake freezes evidence (immutable, digest-addressed) but the
-    catalog source row often keeps no live config. Assembly recovers those
-    rows instead of skipping the source. Rows whose body fails to parse are
-    ignored (never guessed at) — a partial recovery is honest, an invented
-    ref is not.
-    """
+    """Rebuild EvidenceRefs from a source's frozen evidence_ref rows (the catalog source row
+    often keeps no live config); unparseable bodies are dropped, never guessed at."""
     refs: list[EvidenceRef] = []
     for row in catalog.list_evidence_refs_for_source(source["id"]):
         try:
@@ -107,8 +85,7 @@ class AssembleResult:
         }
 
 class AssembleError(RuntimeError):
-    """Assembly failed in a way the caller must handle (empty evidence,
-    unusable git source, ...). Never papered over with partial output."""
+    """Assembly failed (empty evidence, unusable git source, ...); never partial output."""
 
 def _parse_roles(spec: Sequence[str | Role]) -> tuple[Role, ...]:
     roles: list[Role] = []
@@ -121,8 +98,7 @@ def _parse_roles(spec: Sequence[str | Role]) -> tuple[Role, ...]:
     return tuple(roles)
 
 def _git_config(source: dict, limits: dict) -> dict:
-    """Adapter config for a git source: config wins, locator is the
-    fallback root; --limit-files bounds the excerpted paths."""
+    """config wins, locator is the fallback root; --limit-files bounds excerpted paths."""
     config = dict(source.get("config") or {})
     config.setdefault("root", source.get("locator", ""))
     max_files = limits.get("max_files")
@@ -135,14 +111,9 @@ def assemble(
     *,
     objective: str,
     roles: Sequence[str | Role] = DEFAULT_ROLES,
-    limits: Optional[dict] = None,
+    limits: dict | None = None,
 ) -> AssembleResult:
-    """Collect evidence for ``project_name``, snapshot it, persist role packs.
-
-    Returns an AssembleResult carrying every digest needed for citation.
-    Raises AssembleError when no evidence could be collected (an empty pack
-    is a configuration error, not a valid downstream input).
-    """
+    """Collect, snapshot, persist role packs; AssembleError when no evidence was collected."""
     objective = (objective or "").strip()
     if not objective:
         raise AssembleError("objective must be non-empty")
@@ -162,45 +133,26 @@ def assemble(
     for source in sources:
         adapter_kind = _KIND_TO_ADAPTER.get(source["kind"])
         if adapter_kind is None:
-            frozen = _frozen_refs_for_source(source)
-            if frozen:
-                per_source.append((source["id"], frozen))
-                collected.extend(frozen)
-                collected_names.append(source["name"])
-                continue
-            skipped.append(
-                SkippedSource(
-                    name=source["name"],
-                    kind=source["kind"],
-                    reason=f"no adapter registered for source kind {source['kind']!r}",
-                )
-            )
-            continue
-        adapter = get_adapter(adapter_kind)
-        if adapter_kind == "git_local":
-            config = _git_config(source, limits)
+            refs = []
+            reason = f"no adapter registered for source kind {source['kind']!r}"
         else:
-            config = dict(source.get("config") or {})
-        refs = adapter.collect(config, why=objective, limits=adapter_limits or None)
-        if not refs:
-            frozen = _frozen_refs_for_source(source)
-            if frozen:
-                per_source.append((source["id"], frozen))
-                collected.extend(frozen)
-                collected_names.append(source["name"])
-                continue
-            skipped.append(
-                SkippedSource(
-                    name=source["name"],
-                    kind=source["kind"],
-                    reason="adapter returned no evidence for this source config",
-                )
+            if adapter_kind == "git_local":
+                config = _git_config(source, limits)
+            else:
+                config = dict(source.get("config") or {})
+            refs = get_adapter(adapter_kind).collect(
+                config, why=objective, limits=adapter_limits or None
             )
+            reason = "adapter returned no evidence for this source config"
+        live = bool(refs)
+        refs = refs or _frozen_refs_for_source(source)
+        if not refs:
+            skipped.append(SkippedSource(name=source["name"], kind=source["kind"], reason=reason))
             continue
         per_source.append((source["id"], refs))
         collected.extend(refs)
         collected_names.append(source["name"])
-        if adapter_kind == "git_local":
+        if live and adapter_kind == "git_local":
             repo = capture_repo_snapshot(config["root"])
             if repo is not None:
                 repos.append(repo)
@@ -212,9 +164,7 @@ def assemble(
             f"({', '.join(s.name for s in skipped) or 'none configured'})"
         )
 
-    snapshot: LandscapeSnapshot = assemble_snapshot(
-        project_name, collected, repos
-    )
+    snapshot: LandscapeSnapshot = assemble_snapshot(project_name, collected, repos)
 
     for source_id, refs in per_source:
         for ref in refs:
@@ -225,11 +175,10 @@ def assemble(
     for ref in snapshot.evidence:
         catalog.link_snapshot_evidence(snapshot_digest, ref.digest)
 
-    pack_digests: dict[str, str] = {}
-    for role in role_tuple:
-        pack: ContextPack = build_pack(snapshot, role)
-        pack_digests[role.value] = catalog.insert_context_pack(pack)
-
+    pack_digests = {
+        role.value: catalog.insert_context_pack(build_pack(snapshot, role))
+        for role in role_tuple
+    }
     tier_counts = Counter(ref.trust_tier.value for ref in snapshot.evidence)
     return AssembleResult(
         project=project_name,
@@ -241,7 +190,7 @@ def assemble(
         collected_sources=tuple(collected_names),
     )
 
-def main(argv: Optional[list[str]] = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(
         prog="assemble_pack.py", description=__doc__.splitlines()[0]
     )
@@ -266,11 +215,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     args = p.parse_args(argv)
 
-    limits: dict = {}
-    if args.limit_files is not None:
-        limits["max_files"] = args.limit_files
-    if args.max_commits is not None:
-        limits["max_commits"] = args.max_commits
+    limits = {
+        k: v
+        for k, v in (("max_files", args.limit_files), ("max_commits", args.max_commits))
+        if v is not None
+    }
 
     roles = [r.strip() for r in args.roles.split(",") if r.strip()]
     try:
@@ -291,9 +240,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"pack[{role}]: {digest}")
     counts = ", ".join(f"{k}={v}" for k, v in result.evidence_counts.items())
     print(f"evidence: {counts or 'none'}")
-    if result.skipped_sources:
-        for s in result.skipped_sources:
-            print(f"skipped:  {s.name} (kind={s.kind}) — {s.reason}")
+    for s in result.skipped_sources:
+        print(f"skipped:  {s.name} (kind={s.kind}) — {s.reason}")
     print("PACK_JSON: " + json.dumps(result.to_dict()))
     return 0
 

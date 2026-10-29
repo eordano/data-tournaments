@@ -1,54 +1,33 @@
 #!/usr/bin/env python3
-"""Developer-opinion learning loop persistence (wave-8 B5).
+"""Developer-opinion learning loop persistence (docs/reviews/bugsweep-product-model.md §4.3).
 
-ReviewRuleProposal -> human-gated promotion -> versioned ReviewRule
-(docs/reviews/bugsweep-product-model.md §4.3). Proposals are MUTABLE rows
-mined from the review-comment corpus; they carry attribution, OBSERVED
-B/N enforcement class, ≥2 verbatim evidence quotes ("the rule is only as
-strong as these"), exceptions, conflicts and dissent.
+ReviewRuleProposal (mutable, mined from review comments; attribution, observed B/N
+class, >=2 verbatim evidence quotes, exceptions, conflicts, dissent) -> human-gated
+promotion -> versioned ReviewRule. Lifecycle: draft -> evaluated -> versioned
+(terminal); draft/evaluated -> rejected (terminal). Evaluation is EVIDENCE, never
+approval. promote() is the ONLY writer of review_rule: bin.approvals.authorize
+(fail-closed RBAC), approval_event audit row, then rule_text/evidence/attribution/
+dissent frozen into an append-only UNIQUE(name, version) row; old versions remain
+(rollback = repoint). Nothing auto-promotes.
 
-Lifecycle (grounded in the aug16/aug17 corpus; sticky terminals):
-
-  draft -> evaluated -> versioned            (promotion collapses
-  draft/evaluated -> rejected  (terminal)     approved+versioned into the
-  versioned            (terminal)             single atomic promote() step)
-
-* draft      — mined; quotes + counts attached; nothing downstream changes.
-* evaluated  — back-tested (retro-apply / fixture-must-trip). Evaluation is
-               EVIDENCE, not approval: it can never promote by itself.
-* versioned  — a human principal promoted it. Promotion is the ONLY writer
-               of review_rule and it (1) authorizes the principal via
-               bin.approvals.authorize (fail-closed RBAC), (2) writes an
-               approval_event audit row, (3) FREEZES rule_text/evidence/
-               attribution/dissent into an immutable versioned review_rule
-               row (UNIQUE(name, version); append-only triggers). Dissent
-               is carried, never erased. Old versions remain — rollback is
-               a repoint, not a delete.
-
-Raw comments / frequency counts NEVER auto-promote: there is no code path
-from create_proposal or record_evaluation to a review_rule row.
-
-CLI is a debug aid mirroring the module functions:
-  review_rules.py init
-  review_rules.py create-proposal --from-json FILE
-  review_rules.py list [--status S] [--category C]
-  review_rules.py promote --id N --principal P --name NAME [--supersedes S]
-  review_rules.py history --name NAME
+CLI: review_rules.py init | create-proposal --from-json FILE | list [--status S]
+[--category C] | promote --id N --principal P --name NAME [--supersedes S] | history
+--name NAME
 """
 from __future__ import annotations
 
-import argparse
 import json
 import sqlite3
 import sys
 from pathlib import Path
-from typing import Any, Optional
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from bin.campaigns import _connect, _db_path, _row_to_dict
+from bin import dbutil
+from bin.catalog import init
+from bin.cliutil import subcommands
 
 STATUSES = ("draft", "evaluated", "approved", "versioned", "rejected")
 TERMINAL_STATUSES = ("versioned", "rejected")
@@ -64,34 +43,27 @@ _JSON_FIELDS = (
     "mechanization",
     "application_targets",
 )
-
-def init() -> None:
-    """Apply the shared schema file. Idempotent (all DDL is IF NOT EXISTS)."""
-    from bin import catalog
-
-    catalog.init()
+_RULE_JSON_FIELDS = ("evidence", "attribution", "dissent")
 
 def create_proposal(
     *,
     category: str,
     rule_text: str,
     evidence: list[dict],
-    sub_forms: Optional[list] = None,
+    sub_forms: list | None = None,
     approx_frequency: int = 0,
     window: str = "",
     blocking_class: str = "N",
     written_status: str = "unwritten",
     doc_pointer: str = "",
-    top_enforcers: Optional[list] = None,
-    exceptions: Optional[list] = None,
-    conflicts_with: Optional[list] = None,
-    dissent: Optional[list] = None,
-    mechanization: Optional[dict] = None,
-    application_targets: Optional[list] = None,
+    top_enforcers: list | None = None,
+    exceptions: list | None = None,
+    conflicts_with: list | None = None,
+    dissent: list | None = None,
+    mechanization: dict | None = None,
+    application_targets: list | None = None,
 ) -> int:
-    """Create a draft proposal. REQUIRES ≥2 evidence quotes — the corpus
-    rule: a proposal is only as strong as its evidence. Frequency counts
-    without quotes are not a proposal."""
+    """Draft proposal; REQUIRES >=2 evidence quotes."""
     if not category:
         raise ValueError("category is required")
     if not rule_text:
@@ -105,7 +77,7 @@ def create_proposal(
             "a proposal requires >=2 evidence quotes — "
             "the rule is only as strong as its evidence"
         )
-    with _connect() as conn:
+    with dbutil.connect() as conn:
         cur = conn.execute(
             "INSERT INTO review_rule_proposal(category, rule_text, sub_forms, "
             "approx_frequency, window, blocking_class, written_status, "
@@ -134,16 +106,16 @@ def create_proposal(
         return cur.lastrowid
 
 def get_proposal(proposal_id: int) -> dict:
-    with _connect() as conn:
+    with dbutil.connect() as conn:
         row = conn.execute(
             "SELECT * FROM review_rule_proposal WHERE id=?", (proposal_id,)
         ).fetchone()
         if row is None:
             raise LookupError(f"no review_rule_proposal with id {proposal_id}")
-        return _row_to_dict(row, _JSON_FIELDS)
+        return dbutil.row_to_dict(row, _JSON_FIELDS)
 
 def list_proposals(
-    *, status: Optional[str] = None, category: Optional[str] = None
+    *, status: str | None = None, category: str | None = None
 ) -> list[dict]:
     q = "SELECT * FROM review_rule_proposal WHERE 1=1"
     args: tuple = ()
@@ -156,27 +128,27 @@ def list_proposals(
         q += " AND category=?"
         args += (category,)
     q += " ORDER BY id"
-    with _connect() as conn:
+    with dbutil.connect() as conn:
         rows = conn.execute(q, args).fetchall()
-        return [_row_to_dict(r, _JSON_FIELDS) for r in rows]
+        return [dbutil.row_to_dict(r, _JSON_FIELDS) for r in rows]
+
+def _proposal_status(conn: sqlite3.Connection, proposal_id: int) -> str:
+    row = conn.execute(
+        "SELECT status FROM review_rule_proposal WHERE id=?", (proposal_id,)
+    ).fetchone()
+    if row is None:
+        raise LookupError(f"no review_rule_proposal with id {proposal_id}")
+    return row["status"]
 
 def record_evaluation(proposal_id: int, *, evaluated_by: str, result: str) -> None:
-    """draft -> evaluated. Evaluation is EVIDENCE, not approval: it attaches
-    a back-test reference + result but cannot promote. Only valid from
-    draft (re-evaluating a settled or already-evaluated proposal is an
-    error, not a silent overwrite)."""
+    """draft -> evaluated (attaches back-test ref + result, cannot promote); any other
+    source state is an error."""
     if not evaluated_by:
         raise ValueError("evaluated_by is required (judge run / back-test reference)")
-    with _connect() as conn:
-        row = conn.execute(
-            "SELECT status FROM review_rule_proposal WHERE id=?", (proposal_id,)
-        ).fetchone()
-        if row is None:
-            raise LookupError(f"no review_rule_proposal with id {proposal_id}")
-        if row["status"] != "draft":
-            raise ValueError(
-                f"record_evaluation requires status 'draft', got {row['status']!r}"
-            )
+    with dbutil.connect() as conn:
+        status = _proposal_status(conn, proposal_id)
+        if status != "draft":
+            raise ValueError(f"record_evaluation requires status 'draft', got {status!r}")
         conn.execute(
             "UPDATE review_rule_proposal SET status='evaluated', evaluated_by=?, "
             "evaluation_result=?, updated_at=datetime('now') WHERE id=?",
@@ -185,17 +157,11 @@ def record_evaluation(proposal_id: int, *, evaluated_by: str, result: str) -> No
         conn.commit()
 
 def reject(proposal_id: int, *, reason: str) -> None:
-    """Sticky terminal rejection. Rejecting an already-terminal proposal is
-    a silent no-op (workflow_runs / finding precedent)."""
+    """Sticky terminal; already-terminal is a silent no-op."""
     if not reason:
         raise ValueError("a rejection requires a reason")
-    with _connect() as conn:
-        row = conn.execute(
-            "SELECT status FROM review_rule_proposal WHERE id=?", (proposal_id,)
-        ).fetchone()
-        if row is None:
-            raise LookupError(f"no review_rule_proposal with id {proposal_id}")
-        if row["status"] in TERMINAL_STATUSES:
+    with dbutil.connect() as conn:
+        if _proposal_status(conn, proposal_id) in TERMINAL_STATUSES:
             return
         conn.execute(
             "UPDATE review_rule_proposal SET status='rejected', "
@@ -209,23 +175,13 @@ def promote(
     *,
     principal: str,
     name: str,
-    version: Optional[int] = None,
-    supersedes: Optional[str] = None,
+    version: int | None = None,
+    supersedes: str | None = None,
 ) -> dict:
-    """Promote an EVALUATED proposal into an immutable versioned rule.
-
-    Human-gated, fail-closed: bin.approvals.authorize(principal,
-    'rule:<name>') must grant (ApprovalDenied propagates — no policy means
-    NO promotions, not everyone-promotes). An approval_event audit row is
-    written (workflow_id 'rule:<name>:v<version>'), then rule_text /
-    evidence / attribution (top_enforcers) / dissent are FROZEN into the
-    review_rule row and the proposal is marked 'versioned' (terminal).
-
-    Corpus lifecycle: draft proposals must be evaluated FIRST (back-tested)
-    — promote from draft raises. Terminal proposals cannot be promoted.
-    Dissent is carried verbatim, never erased. version defaults to
-    latest(name)+1; old versions remain (rollback = repoint).
-    """
+    """EVALUATED proposal -> immutable versioned rule: authorize(principal, 'rule:<name>')
+    (ApprovalDenied propagates), approval_event with workflow_id 'rule:<name>:v<version>',
+    freeze rule_text/evidence/attribution/dissent, mark the proposal 'versioned'. Draft or
+    terminal proposals raise; version defaults to latest(name)+1."""
     from bin import approvals
 
     if not name:
@@ -239,7 +195,7 @@ def promote(
 
     policy_id = approvals.authorize(principal, f"rule:{name}")
 
-    with _connect() as conn:
+    with dbutil.connect() as conn:
         if version is None:
             row = conn.execute(
                 "SELECT MAX(version) AS v FROM review_rule WHERE name=?", (name,)
@@ -256,7 +212,7 @@ def promote(
         policy_id=policy_id,
     )
 
-    with _connect() as conn:
+    with dbutil.connect() as conn:
         try:
             cur = conn.execute(
                 "INSERT INTO review_rule(name, version, category, rule_text, "
@@ -295,76 +251,59 @@ def promote(
     }
 
 def get_rule(name: str, version: int) -> dict:
-    with _connect() as conn:
+    with dbutil.connect() as conn:
         row = conn.execute(
             "SELECT * FROM review_rule WHERE name=? AND version=?", (name, version)
         ).fetchone()
         if row is None:
             raise LookupError(f"no review_rule {name!r} v{version}")
-        return _row_to_dict(row, ("evidence", "attribution", "dissent"))
+        return dbutil.row_to_dict(row, _RULE_JSON_FIELDS)
 
 def active_rules() -> list[dict]:
     """Latest version per name (old versions remain; rollback = repoint)."""
-    with _connect() as conn:
+    with dbutil.connect() as conn:
         rows = conn.execute(
             "SELECT r.* FROM review_rule r JOIN ("
             "  SELECT name, MAX(version) AS v FROM review_rule GROUP BY name"
             ") latest ON r.name = latest.name AND r.version = latest.v "
             "ORDER BY r.name"
         ).fetchall()
-        return [_row_to_dict(r, ("evidence", "attribution", "dissent")) for r in rows]
+        return [dbutil.row_to_dict(r, _RULE_JSON_FIELDS) for r in rows]
 
 def rule_history(name: str) -> list[dict]:
     """All versions of a rule, oldest first (the supersedes chain)."""
-    with _connect() as conn:
+    with dbutil.connect() as conn:
         rows = conn.execute(
             "SELECT * FROM review_rule WHERE name=? ORDER BY version", (name,)
         ).fetchall()
         if not rows:
             raise LookupError(f"no review_rule named {name!r}")
-        return [_row_to_dict(r, ("evidence", "attribution", "dissent")) for r in rows]
+        return [dbutil.row_to_dict(r, _RULE_JSON_FIELDS) for r in rows]
 
-def _print(obj: Any) -> None:
-    print(json.dumps(obj, indent=2, default=str))
-
-def main(argv: Optional[list[str]] = None) -> int:
-    p = argparse.ArgumentParser(
-        prog="review_rules.py", description=__doc__.splitlines()[0]
-    )
-    sub = p.add_subparsers(dest="cmd", required=True)
-
-    sub.add_parser("init", help="apply the shared schema (idempotent)")
-
-    sp = sub.add_parser("create-proposal")
-    sp.add_argument(
-        "--from-json", required=True,
-        help="path to a JSON file with the proposal fields (§4.3 shape)",
-    )
-    sp = sub.add_parser("list")
-    sp.add_argument("--status", choices=STATUSES)
-    sp.add_argument("--category")
-    sp = sub.add_parser("promote")
-    sp.add_argument("--id", type=int, required=True)
-    sp.add_argument("--principal", required=True)
-    sp.add_argument("--name", required=True)
-    sp.add_argument("--version", type=int)
-    sp.add_argument("--supersedes")
-    sp = sub.add_parser("history")
-    sp.add_argument("--name", required=True)
-
+def main(argv: list[str] | None = None) -> int:
+    p = subcommands(__doc__.splitlines()[0], [
+        ("init", (), "apply the shared schema (idempotent)"),
+        ("create-proposal", [("--from-json", {
+            "required": True,
+            "help": "path to a JSON file with the proposal fields (§4.3 shape)"})]),
+        ("list", [("--status", {"choices": STATUSES}), ("--category", {})]),
+        ("promote", [("--id", {"type": int, "required": True}), "--principal", "--name",
+                     ("--version", {"type": int}), ("--supersedes", {})]),
+        ("history", ["--name"]),
+    ], prog="review_rules.py")
     args = p.parse_args(argv)
     cmd = args.cmd
 
     if cmd == "init":
         init()
-        print(f"schema applied at {_db_path()}")
+        print(f"schema applied at {dbutil.db_path()}")
     elif cmd == "create-proposal":
         fields = json.loads(Path(args.from_json).read_text())
-        _print({"id": create_proposal(**fields)})
+        dbutil.print_json({"id": create_proposal(**fields)})
     elif cmd == "list":
-        _print(list_proposals(status=args.status, category=args.category))
+        dbutil.print_json(list_proposals(status=args.status, category=args.category))
     elif cmd == "promote":
-        _print(
+        dbutil.print_json(
             promote(
                 args.id,
                 principal=args.principal,
@@ -374,7 +313,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             )
         )
     elif cmd == "history":
-        _print(rule_history(args.name))
+        dbutil.print_json(rule_history(args.name))
     return 0
 
 if __name__ == "__main__":

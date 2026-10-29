@@ -1,28 +1,11 @@
 defmodule TournamentUi.Approvals do
   @moduledoc """
-  Elixir mirror of the approval gateway (bin/approvals.py) — the ONLY
-  sanctioned Phoenix path for approval/rejection Signals.
-
-  Enforces, in order (same contract as the Python module):
-
-  1. IDENTITY — the caller supplies a principal. In this single-operator
-     local deployment the principal is the `DT_OPERATOR` env var read at
-     runtime by the LiveView; blank principals are rejected here.
-  2. AUTHORIZATION — `authorize/2` replicates the fail-closed policy check:
-     the principal must appear in the approver allowlist of an ACTIVE
-     policy row (kind='approval') whose scope glob matches the workflow id.
-     No active approval policy means NO approvals (fail closed).
-  3. AUDIT — an `approval_event` row is INSERTed via exqlite BEFORE
-     delivery (append-only; UPDATE/DELETE blocked by triggers). A failed
-     delivery keeps the audit row: it records intent, by design.
-  4. DELIVERY — shell-out to the release-workflow client CLI
-     (`python3 -m bin.release_workflow.client approve|reject ...`), run
-     from the repo root. Overridable via `DT_RELEASE_CLIENT_CMD` so tests
-     can point at a stub instead of a live Temporal server.
-
-  Glob matching supports `*` and `?` only — Python's fnmatch additionally
-  supports `[seq]` character classes (documented divergence; scopes here
-  use plain `release:*` shapes).
+  Elixir mirror of bin/approvals.py, the ONLY Phoenix path for approval/rejection Signals:
+  IDENTITY (principal = `DT_OPERATOR`, blank rejected) → AUTHORIZATION (`authorize/2`: principal
+  listed in an ACTIVE kind='approval' policy whose scope glob matches; no policy = deny) → AUDIT
+  (`approval_event` row written BEFORE delivery; a failed delivery keeps it) → DELIVERY
+  (`python3 -m bin.release_workflow.client approve|reject`, overridable via `DT_RELEASE_CLIENT_CMD`).
+  Globs support `*` and `?` only (no `[seq]`, unlike fnmatch).
   """
 
   alias Exqlite.Sqlite3
@@ -30,13 +13,7 @@ defmodule TournamentUi.Approvals do
   @approve "approved"
   @reject "rejected"
 
-  @doc """
-  Return `{:ok, policy_id}` or `{:error, reason}` (fail closed).
-
-  Mirrors bin/approvals.py authorize(): no principal, no active approval
-  policy, malformed/non-object rules, scope mismatch, or an unlisted
-  principal all deny.
-  """
+  @doc "`{:ok, policy_id}` or `{:error, reason}`; every malformed/missing/mismatched case denies (mirrors bin/approvals.py)."
   def authorize(principal, workflow_id) do
     principal = String.trim(principal || "")
 
@@ -68,7 +45,6 @@ defmodule TournamentUi.Approvals do
                do: id
 
           _ ->
-            # malformed or non-object rule: never treat as a grant
             nil
         end
       end)
@@ -84,9 +60,6 @@ defmodule TournamentUi.Approvals do
     end
   end
 
-  # Missing scope defaults to "*"; a PRESENT but malformed scope must DENY,
-  # never widen (mirrors bin/approvals.py _scope_matches). Scopes using
-  # unsupported glob syntax ([seq] character classes) are rejected outright.
   defp validated_scope(rule) do
     case Map.fetch(rule, "scope") do
       :error ->
@@ -175,7 +148,7 @@ defmodule TournamentUi.Approvals do
         "policy_id, created_at FROM approval_event " <>
         "WHERE temporal_workflow_id = ? ORDER BY id"
 
-    case read_query(sql, [workflow_id]) do
+    case TournamentUi.Db.query(sql, [workflow_id]) do
       {:ok, rows} ->
         Enum.map(rows, fn [id, wf_id, decision, approver, reason, policy_id, created_at] ->
           %{
@@ -194,14 +167,7 @@ defmodule TournamentUi.Approvals do
     end
   end
 
-  @doc """
-  Authorize → audit → deliver. The one sanctioned Phoenix entry point.
-
-  Returns `{:ok, %{event_id: id, decision: d, delivery: :ok | {:failed,
-  output}}}` or `{:error, reason}` when authorization denies. Audit is
-  written BEFORE delivery — a failed send keeps the recorded intent for
-  operator reconciliation and is reported, not rolled back.
-  """
+  @doc "Authorize → audit → deliver: `{:ok, %{event_id, decision, delivery: :ok | {:failed, output}}}` or `{:error, reason}`; audit is written BEFORE delivery and never rolled back."
   def submit_decision(workflow_id, approved?, principal, reason \\ "") do
     with {:ok, policy_id} <- authorize(principal, workflow_id) do
       decision = if approved?, do: @approve, else: @reject
@@ -219,17 +185,9 @@ defmodule TournamentUi.Approvals do
   end
 
   @doc """
-  Deliver ONLY the Signal — no audit row. The retry path for a decision
-  whose `approval_event` row is already recorded (audit-before-delivery
-  means a failed send leaves recorded intent; re-sending must not record
-  it twice). Returns `{:ok, output}` or `{:failed, output}`.
-
-  Shells out to the release-workflow client from the repo root.
-  `DT_RELEASE_CLIENT_CMD` is used VERBATIM when set (point it at the
-  temporalio venv python: `/path/.venv/bin/python -m
-  bin.release_workflow.client`); otherwise the default comes from
-  Application config `:release_client_cmd` — bare `python3` typically
-  lacks the temporalio package, so deployments should set one of the two.
+  Deliver ONLY the Signal (retry path; never a second audit row): `{:ok, output}` or `{:failed, output}`.
+  `DT_RELEASE_CLIENT_CMD` is used verbatim when set (point it at a temporalio venv python), else
+  Application config `:release_client_cmd`; bare `python3` usually lacks temporalio.
   """
   def deliver_signal(workflow_id, approved?, approver, reason) do
     [cmd | base_args] = String.split(release_client_cmd())
@@ -239,14 +197,12 @@ defmodule TournamentUi.Approvals do
     args =
       base_args ++ [action, workflow_id, "--approver", approver, "--reason", reason]
 
-    case System.cmd(cmd, args, stderr_to_stdout: true, cd: repo_root()) do
+    case System.cmd(cmd, args, stderr_to_stdout: true, cd: TournamentUi.Paths.repo_root()) do
       {out, 0} -> {:ok, String.trim(out)}
       {out, _nonzero} -> {:failed, String.trim(out)}
     end
   end
 
-  # Env override wins (verbatim); the Application config carries the
-  # deployment default so nothing hardcodes bare `python3` at call sites.
   defp release_client_cmd do
     System.get_env("DT_RELEASE_CLIENT_CMD") ||
       Application.get_env(
@@ -256,52 +212,14 @@ defmodule TournamentUi.Approvals do
       )
   end
 
-  defp repo_root,
-    do: System.get_env("DATA_TOURNAMENTS_REPO") || Path.expand("../../..", __DIR__)
+  defp db_path, do: TournamentUi.Db.path()
 
-  # ── DB plumbing ─────────────────────────────────────────────────────────
-
-  defp db_path do
-    home = System.get_env("DATA_TOURNAMENTS_HOME") || "/tmp/data-tournaments"
-    Path.join(home, "judgements.db")
-  end
-
-  # Older DB without the policy table: empty list, so authorize fails
-  # closed with the no-active-policy error (Python parity).
   defp active_approval_policies do
     sql = "SELECT id, rule FROM policy WHERE kind='approval' AND status='active'"
 
-    case read_query(sql, []) do
+    case TournamentUi.Db.query(sql, []) do
       {:ok, rows} -> rows
       _ -> []
-    end
-  end
-
-  defp read_query(sql, params) do
-    if not File.exists?(db_path()) do
-      {:error, :no_db}
-    else
-      {:ok, conn} = Sqlite3.open(db_path(), mode: :readonly)
-
-      try do
-        :ok = Sqlite3.execute(conn, "PRAGMA busy_timeout = 5000")
-        {:ok, stmt} = Sqlite3.prepare(conn, sql)
-        :ok = Sqlite3.bind(stmt, params)
-        rows = collect(conn, stmt, [])
-        Sqlite3.release(conn, stmt)
-        {:ok, Enum.reverse(rows)}
-      catch
-        kind, value -> {:error, {kind, value}}
-      after
-        Sqlite3.close(conn)
-      end
-    end
-  end
-
-  defp collect(conn, stmt, acc) do
-    case Sqlite3.step(conn, stmt) do
-      {:row, row} -> collect(conn, stmt, [row | acc])
-      :done -> acc
     end
   end
 end

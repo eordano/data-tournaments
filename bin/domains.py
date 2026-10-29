@@ -1,26 +1,13 @@
-"""Domain CRUD over the fabric SQLite DB.
-
-A domain bundles (corpus_source, generator_prompt, judge_prompt, rubric)
-into a named, runnable card-prioritization tournament.
-"""
+"""Domain CRUD over the fabric SQLite DB: (corpus_source, generator_prompt,
+judge_prompt, rubric) named as a runnable tournament."""
 from __future__ import annotations
+
 import json
-import os
 import sqlite3
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Optional
 
-def _db_path() -> Path:
-    home = Path(os.environ.get("DATA_TOURNAMENTS_HOME", "/tmp/data-tournaments"))
-    return home / "judgements.db"
+from bin import dbutil
 
-def _connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(str(_db_path()))
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA busy_timeout = 5000")
-    return conn
 
 @dataclass
 class DomainSpec:
@@ -67,9 +54,9 @@ def create_domain(
     name: str,
     description: str,
     corpus_source: dict,
-    rubric: Optional[str] = None,
-    generator_prompt: Optional[str] = None,
-    judge_prompt: Optional[str] = None,
+    rubric: str | None = None,
+    generator_prompt: str | None = None,
+    judge_prompt: str | None = None,
 ) -> int:
     _validate_corpus_source(corpus_source)
     gen = generator_prompt or f"card-generator:{name}"
@@ -80,7 +67,7 @@ def create_domain(
     if rubric is not None:
         columns.append("rubric")
         values.append(rubric)
-    with _connect() as conn:
+    with dbutil.connect() as conn:
         existing = conn.execute("SELECT id FROM domain WHERE name=?", (name,)).fetchone()
         if existing is not None:
             raise ValueError(f"domain {name!r} already exists")
@@ -111,28 +98,15 @@ def default_rubric() -> str:
 
     return judgement.DEFAULT_TEMPLATE_NAME
 
-def schema_default_rubric() -> Optional[str]:
-    """What the domain table's own DEFAULT says, or None if it has none.
-
-    Stale on any pre-rename database. Compared against default_rubric() by the
-    fresh-database test; never used to decide what a new domain gets.
-    """
-    with _connect() as conn:
-        for row in conn.execute("PRAGMA table_info(domain)"):
-            if row["name"] == "rubric":
-                value = row["dflt_value"]
-                return None if value is None else str(value).strip("'")
-    return None
-
 def get_domain(name: str) -> DomainSpec:
-    with _connect() as conn:
+    with dbutil.connect() as conn:
         row = conn.execute("SELECT * FROM domain WHERE name=?", (name,)).fetchone()
         if row is None:
             raise LookupError(f"no domain named {name!r}")
         return _row_to_spec(row)
 
 def list_domains(status: str = "active") -> list[DomainSpec]:
-    with _connect() as conn:
+    with dbutil.connect() as conn:
         rows = conn.execute(
             "SELECT * FROM domain WHERE status=? ORDER BY created_at DESC",
             (status,),
@@ -140,29 +114,23 @@ def list_domains(status: str = "active") -> list[DomainSpec]:
         return [_row_to_spec(r) for r in rows]
 
 def archive_domain(name: str) -> None:
-    with _connect() as conn:
+    with dbutil.connect() as conn:
         conn.execute("UPDATE domain SET status='archived' WHERE name=?", (name,))
         conn.commit()
 
 def update_domain(
     name: str,
     *,
-    description: Optional[str] = None,
-    corpus_source: Optional[dict] = None,
+    description: str | None = None,
+    corpus_source: dict | None = None,
 ) -> None:
-    """Update a domain in place. Name is immutable (it's the foreign key to
-    Langfuse prompt names — rename = archive + create).
-
-    Prompt edits are not handled here — they're a separate concern owned by
-    bin.prompts.push (which is text-equality idempotent). Callers wanting to
-    edit prompts should push them and call this with description/corpus_source
-    only.
-    """
+    """Name is immutable (Langfuse prompt key; rename = archive + create); prompts go
+    through bin.prompts.push, not here."""
     if description is None and corpus_source is None:
         return
     if corpus_source is not None:
         _validate_corpus_source(corpus_source)
-    with _connect() as conn:
+    with dbutil.connect() as conn:
         existing = conn.execute("SELECT id FROM domain WHERE name=?", (name,)).fetchone()
         if existing is None:
             raise LookupError(f"no domain named {name!r}")

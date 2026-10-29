@@ -10,7 +10,9 @@ supervised stack + fresh pipeline-bound campaign, per clarify default).
   validator, NOT an executor. Operationalizing means: the stack runs,
   the domain is BOUND to branch-fix-review v1, and each stage is
   orchestrated by the existing per-stage tools (generate_cards,
-  branch_author, fix_branches validate, branch_ship, release worker).
+  branch_author, the campaign/UI deterministic microVM validator, branch_ship,
+  release worker). The former `fix_branches validate` host-shell entry point is
+  intentionally retired.
   Nothing may claim "pipeline engine executed this" — stage provenance
   stays with the stage tools.
 - No secrets in any generated env file — var NAMES only; user fills

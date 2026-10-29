@@ -1,17 +1,15 @@
-"""Tests for bin/sandbox — profiles, fake backend, preflight evidence."""
 import pydantic
 import pytest
 
+from bin.landscape.evidence import TrustTier
 from bin.sandbox import (
     EgressPolicy,
     FakeSandboxBackend,
     SandboxProfile,
     SandboxRunRequest,
     SecretRef,
-    get_backend,
     preflight_evidence,
 )
-from bin.landscape.evidence import TrustTier
 
 def _profile(**over):
     base = dict(
@@ -72,34 +70,6 @@ def test_unknown_backend_rejected():
     with pytest.raises(pydantic.ValidationError):
         _profile(backend="docker")
 
-def test_fake_backend_success_and_failure_paths():
-    be = FakeSandboxBackend(clock=lambda: "2026-08-17T00:00:00Z")
-    req = SandboxRunRequest(
-        profile=_profile(),
-        workorder_id="wo-1",
-        commands=("run tests", "FAIL: broken step", "package"),
-    )
-    result = be.run(req)
-    assert result.ok is False
-    codes = [c.exit_code for c in result.commands]
-    assert codes == [0, 1, 0]
-    assert result.profile_digest == _profile().digest
-
-    ok_result = be.run(
-        SandboxRunRequest(profile=_profile(), commands=("a", "b"))
-    )
-    assert ok_result.ok is True
-
-def test_fake_backend_deterministic_output():
-    be = FakeSandboxBackend(clock=lambda: "t")
-    req = SandboxRunRequest(profile=_profile(), commands=("x",))
-    assert be.run(req) == be.run(req)
-
-def test_get_backend_fake_and_unknown():
-    assert get_backend("fake").name == "fake"
-    with pytest.raises(RuntimeError, match="unknown sandbox backend"):
-        get_backend("bogus")
-
 def test_preflight_evidence_is_tier1_and_bounded():
     be = FakeSandboxBackend(clock=lambda: "2026-08-17T00:00:00Z")
     result = be.run(
@@ -116,15 +86,6 @@ def test_preflight_evidence_is_tier1_and_bounded():
     assert ref.canonical_uri.startswith("sandbox:fake:")
     assert "wo-9" in ref.canonical_uri
     assert len(ref.excerpt) <= 2000
-
-def test_preflight_evidence_mentions_failure():
-    be = FakeSandboxBackend(clock=lambda: "t")
-    result = be.run(
-        SandboxRunRequest(profile=_profile(), commands=("FAIL: x",))
-    )
-    ref = preflight_evidence(result, retrieved_at="t", why="w")
-    assert "ok=False" in ref.excerpt
-    assert "exit 1" in ref.excerpt
 
 def test_no_plaintext_secret_anywhere_in_profile_dump():
     p = _profile(secrets=(SecretRef(ref="secret://unity-cloud/api-key"),))

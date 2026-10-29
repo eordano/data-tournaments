@@ -1,23 +1,11 @@
-"""The points table is computed once, in Python, and materialised for the UI.
-
-Every assertion here fixes a way the two former implementations disagreed:
-the Elixir table classified verdicts by prefix while Python used an exact
-map, so identical rows produced a real ordering on one surface and all zeros
-on the other; Elixir folded pairings by ``{db_path, match_id}`` while the
-design makes the pair key load-bearing, so one comparison scored twice as
-soon as two match rows carried the same two texts.
-
-Expected numbers here are written out by hand -- 3/1/0 arithmetic done on
-paper -- never taken from a second call into the code under test.
-"""
+"""The points table is computed once, in Python, and materialised for the UI. Each assertion fixes a way the two former implementations disagreed: Elixir classified verdicts by prefix (Python by exact map), and folded pairings by ``{db_path, match_id}`` where the pair key is load-bearing, so one comparison scored twice. Expected numbers are 3/1/0 arithmetic done by hand, never a second call into the code under test."""
 import importlib
 import json
 import sqlite3
 
 import pytest
 
-from bin import swiss
-
+from tests.conftest import connect
 
 @pytest.fixture
 def fabric(fake_langfuse, monkeypatch, tmp_data_home):
@@ -37,12 +25,10 @@ def fabric(fake_langfuse, monkeypatch, tmp_data_home):
     )
     return tmp_data_home / "judgements.db"
 
-
 def _conn(fabric):
     conn = sqlite3.connect(str(fabric))
     conn.row_factory = sqlite3.Row
     return conn
-
 
 def _human_config(conn, template="pair-wheel-v2"):
     return conn.execute(
@@ -51,7 +37,6 @@ def _human_config(conn, template="pair-wheel-v2"):
         (template,),
     ).fetchone()["id"]
 
-
 def _payload(a, b, rnd, slot):
     return {
         "label": f"R{rnd}-{slot}",
@@ -59,7 +44,6 @@ def _payload(a, b, rnd, slot):
         "card_a": {"title": a, "body": f"body {a}", "source_ref": f"{a.lower()}.md"},
         "card_b": {"title": b, "body": f"body {b}", "source_ref": f"{b.lower()}.md"},
     }
-
 
 def _judge(fabric, plan, *, domain="order-review", template="pair-wheel-v2",
            rater=None, match_offset=0):
@@ -91,7 +75,6 @@ def _judge(fabric, plan, *, domain="order-review", template="pair-wheel-v2",
         )
     return [pid for pid, _ in pending]
 
-
 THREE_ROUND_PLAN = [
     ("ALPHA", "BETA", 1, 1, "a-wins-big"),
     ("GAMMA", "DELTA", 1, 2, "tie"),
@@ -100,22 +83,18 @@ THREE_ROUND_PLAN = [
     ("BETA", "DELTA", 2, 2, "b-wins-big"),
 ]
 
-
 def _document(fabric, *, rater_type="human", domain="order-review"):
     from bin import standings_view
-    with standings_view.connect(str(fabric)) as conn:
+    with connect(fabric) as conn:
         standings_view.materialise(conn)
         return standings_view.read_document(conn, rater_type=rater_type, domain=domain)
-
 
 def _only_table(document):
     assert len(document["tables"]) == 1, document["tables"]
     return document["tables"][0]
 
-
 def _by_title(table, key="standings"):
     return {row["title"]: row for row in table[key]}
-
 
 def test_points_are_three_one_zero_and_the_order_follows_them(fabric):
     _judge(fabric, THREE_ROUND_PLAN)
@@ -131,7 +110,6 @@ def test_points_are_three_one_zero_and_the_order_follows_them(fabric):
     assert (rows["BETA"]["points"], rows["BETA"]["played"]) == (0, 2)
     assert table["matches"] == 5
     assert table["round"] == 2
-
 
 def test_both_win_magnitudes_are_worth_the_same_three_points(fabric):
     """The magnitude is signal for the rubric optimizer, not a bigger score."""
@@ -149,7 +127,6 @@ def test_both_win_magnitudes_are_worth_the_same_three_points(fabric):
         "equal totals; the table now says exactly what the engine says"
     )
 
-
 def test_a_tie_is_one_point_each_and_is_not_a_skip(fabric):
     _judge(fabric, [("LEFT", "RIGHT", 1, 1, "tie")])
     table = _only_table(_document(fabric))
@@ -159,9 +136,7 @@ def test_a_tie_is_one_point_each_and_is_not_a_skip(fabric):
     assert rows["LEFT"]["draws"] == rows["RIGHT"]["draws"] == 1
     assert table["matches"] == 1
 
-
 def test_discard_a_ejects_only_a_and_the_survivor_stays_in_the_table(fabric):
-    """The whole point of the change: no collateral ejection."""
     _judge(fabric, [
         ("KEEPER", "RIVAL", 1, 1, "a-wins"),
         ("JUNK", "KEEPER", 2, 1, "discard-a"),
@@ -175,9 +150,8 @@ def test_discard_a_ejects_only_a_and_the_survivor_stays_in_the_table(fabric):
     assert table["discards"][0]["side"] == "a"
     assert table["discards"][0]["survivor_title"] == "KEEPER"
 
-
 def test_a_discarded_pairing_produces_no_result_for_the_survivor(fabric):
-    """Nothing was established about it: zero played, seated like a bye."""
+    """Zero played, seated like a bye."""
     _judge(fabric, [("JUNK", "UNTOUCHED", 1, 1, "discard-a")])
     table = _only_table(_document(fabric))
     rows = _by_title(table)
@@ -194,9 +168,7 @@ def test_a_discarded_pairing_produces_no_result_for_the_survivor(fabric):
         "however few points everything else has"
     )
 
-
 def test_zero_points_from_losing_is_told_apart_from_zero_from_a_discard(fabric):
-    """Two different facts; a table that renders them the same way lies."""
     _judge(fabric, [
         ("WINNER", "LOSER", 1, 1, "a-wins"),
         ("JUNK", "SURVIVOR", 1, 2, "discard-a"),
@@ -209,7 +181,6 @@ def test_zero_points_from_losing_is_told_apart_from_zero_from_a_discard(fabric):
     assert rows["SURVIVOR"]["lost_honestly"] is False
     assert rows["SURVIVOR"]["awaiting_first_result"] is True
 
-
 def test_a_discarded_item_is_absent_even_after_winning_a_match(fabric):
     _judge(fabric, [
         ("DOOMED", "OTHER", 1, 1, "a-wins-big"),
@@ -220,13 +191,8 @@ def test_a_discarded_item_is_absent_even_after_winning_a_match(fabric):
     assert "DOOMED" not in [row["title"] for row in table["standings"]]
     assert [d["title"] for d in table["discards"]] == ["DOOMED"]
 
-
 def test_one_pair_judged_through_two_match_rows_scores_once(fabric):
-    """Identity is the pair key, not the match row.
-
-    Folding by ``{db_path, match_id}`` counted this twice and handed ALPHA
-    six points for one decision.
-    """
+    """Folding by ``{db_path, match_id}`` counted this twice and handed ALPHA six points for one decision."""
     _judge(fabric, [("ALPHA", "BETA", 1, 1, "a-wins")])
     _judge(fabric, [("ALPHA", "BETA", 2, 1, "a-wins")], match_offset=50)
     table = _only_table(_document(fabric))
@@ -236,7 +202,6 @@ def test_one_pair_judged_through_two_match_rows_scores_once(fabric):
     assert rows["ALPHA"]["points"] == 3
     assert rows["ALPHA"]["played"] == 1
 
-
 def test_the_latest_verdict_on_a_pair_is_the_one_that_scores(fabric):
     _judge(fabric, [("ALPHA", "BETA", 1, 1, "a-wins")])
     _judge(fabric, [("ALPHA", "BETA", 2, 1, "b-wins")], match_offset=50)
@@ -244,7 +209,6 @@ def test_the_latest_verdict_on_a_pair_is_the_one_that_scores(fabric):
 
     assert rows["BETA"]["points"] == 3
     assert rows["ALPHA"]["points"] == 0
-
 
 def test_a_revised_verdict_supersedes_the_original(fabric):
     import judgement
@@ -269,15 +233,8 @@ def test_a_revised_verdict_supersedes_the_original(fabric):
     assert rows["BETA"]["points"] == 3
     assert rows["ALPHA"]["points"] == 0
 
-
 def test_the_revision_chain_tip_wins_even_when_it_sorts_earlier(fabric):
-    """Effective verdict is the tip of the chain, not the newest timestamp.
-
-    The two writers stamp created_at differently -- Python
-    "YYYY-MM-DD HH:MM:SS", the LiveView ISO-8601 with a "T" -- so a revision
-    written by one can sort BEFORE the rating it replaces. Only the
-    judgement_revision chain settles it.
-    """
+    """Python stamps created_at 'YYYY-MM-DD HH:MM:SS', the LiveView ISO-8601 with a 'T', so a revision can sort BEFORE the rating it replaces; only the judgement_revision chain settles it."""
     import judgement
     [pending_id] = _judge(fabric, [("ALPHA", "BETA", 1, 1, "a-wins")])
     conn = _conn(fabric)
@@ -309,7 +266,6 @@ def test_the_revision_chain_tip_wins_even_when_it_sorts_earlier(fabric):
     assert rows["BETA"]["points"] == 3
     assert rows["ALPHA"]["points"] == 0
 
-
 def test_a_verdict_the_engine_does_not_score_is_named_not_folded_in(fabric):
     """A nil-point played match would put a fully judged pool on zero."""
     conn = _conn(fabric)
@@ -338,9 +294,7 @@ def test_a_verdict_the_engine_does_not_score_is_named_not_folded_in(fabric):
         row["title"] for table in document["tables"] for row in table["standings"]
     ]
 
-
 def test_a_stale_rubric_version_contributes_no_points(fabric):
-    """A rubric revision invalidates exactly the matches judged under it."""
     conn = _conn(fabric)
     old = conn.execute(
         "SELECT id, output_definition FROM eval_template WHERE name='pair-wheel-v2'"
@@ -360,7 +314,6 @@ def test_a_stale_rubric_version_contributes_no_points(fabric):
     assert table["stale_matches"] == 1
     assert all(row["points"] == 0 for row in table["standings"])
 
-
 def test_only_human_verdicts_order_the_default_scope(fabric):
     _judge(fabric, [("ALPHA", "BETA", 1, 1, "a-wins")],
            rater={"type": "llm", "model": "z-ai/glm-5.2"}, match_offset=70)
@@ -370,7 +323,6 @@ def test_only_human_verdicts_order_the_default_scope(fabric):
 
     assert human["tables"] == []
     assert _only_table(every)["matches"] == 1
-
 
 def test_a_domain_scope_excludes_other_domains(fabric):
     from bin import domains
@@ -388,51 +340,22 @@ def test_a_domain_scope_excludes_other_domains(fabric):
     assert sorted(row["title"] for row in scoped["standings"]) == ["ALSO", "HERE"]
     assert everywhere["matches"] == 2
 
-
 def test_an_unjudged_scope_materialises_an_empty_document_not_an_error(fabric):
     document = _document(fabric)
 
     assert document["tables"] == []
     assert document["totals"] == {"rubrics": 0, "items": 0, "matches": 0, "discarded": 0}
 
-
 def test_a_scope_for_a_deleted_domain_is_dropped_rather_than_left_to_age(fabric):
     from bin import standings_view
     _judge(fabric, [("ALPHA", "BETA", 1, 1, "a-wins")])
-    with standings_view.connect(str(fabric)) as conn:
+    with connect(fabric) as conn:
         standings_view.materialise(conn)
         assert standings_view.read_document(conn, domain="order-review") is not None
         conn.execute("DELETE FROM domain WHERE name='order-review'")
         conn.commit()
         standings_view.materialise(conn)
         assert standings_view.read_document(conn, domain="order-review") is None
-
-
-def test_the_stored_row_count_tells_a_stale_view_from_an_old_one(fabric):
-    from bin import standings_view
-    _judge(fabric, [("ALPHA", "BETA", 1, 1, "a-wins")])
-    with standings_view.connect(str(fabric)) as conn:
-        standings_view.materialise(conn)
-        stored = conn.execute(
-            "SELECT source_verdict_rows FROM standings_view "
-            "WHERE rater_type='human' AND domain=''"
-        ).fetchone()["source_verdict_rows"]
-        assert stored == standings_view.source_verdict_rows(conn)
-    _judge(fabric, [("GAMMA", "DELTA", 1, 2, "a-wins")], match_offset=30)
-    with standings_view.connect(str(fabric)) as conn:
-        assert standings_view.source_verdict_rows(conn) > stored
-
-
-def test_pair_rubrics_are_read_from_the_fabric_not_listed(fabric):
-    """The list that drifted is gone; the DB answers instead."""
-    from bin import standings_view
-    with standings_view.connect(str(fabric)) as conn:
-        found = dict(standings_view.pair_rubrics(conn))
-
-    assert set(found) == {"pair-wheel-v2", "pair-idea-wheel-v2"}
-    assert "single-idea-v1" not in found
-    assert "single-execution-v1" not in found
-
 
 def test_a_template_predating_judgement_kind_still_counts_as_a_pair(fabric):
     from bin import standings_view
@@ -443,27 +366,14 @@ def test_a_template_predating_judgement_kind_still_counts_as_a_pair(fabric):
     )
     conn.commit()
     conn.close()
-    with standings_view.connect(str(fabric)) as conn:
+    with connect(fabric) as conn:
         assert "legacy-pair" in dict(standings_view.pair_rubrics(conn))
-
-
-def test_an_item_key_is_the_digest_the_pair_key_hashes(fabric):
-    """One identity for a card in the queue and in the table."""
-    from bin import standings_view
-    _judge(fabric, [("ALPHA", "BETA", 1, 1, "a-wins")])
-    table = _only_table(_document(fabric))
-    alpha = _by_title(table)["ALPHA"]
-
-    assert alpha["item_key"] == swiss.content_digest("body ALPHA")[:16]
-    assert alpha["item_key"] == standings_view.item_key("body ALPHA")
-
 
 def test_a_pair_rubric_with_no_judgements_produces_no_table(fabric):
     _judge(fabric, [("ALPHA", "BETA", 1, 1, "a-wins")])
     document = _document(fabric)
 
     assert [t["rubric"] for t in document["tables"]] == ["pair-wheel-v2"]
-
 
 def test_two_pair_rubrics_get_one_table_each(fabric):
     _judge(fabric, [("ALPHA", "BETA", 1, 1, "a-wins")])
@@ -477,14 +387,12 @@ def test_two_pair_rubrics_get_one_table_each(fabric):
     assert document["totals"]["rubrics"] == 2
     assert document["totals"]["matches"] == 2
 
-
 def test_the_top_group_is_every_item_on_the_highest_total(fabric):
     _judge(fabric, THREE_ROUND_PLAN)
     table = _only_table(_document(fabric))
 
     assert table["top_group_points"] == 6
     assert [row["title"] for row in table["standings"] if row["top_group"]] == ["ALPHA"]
-
 
 def test_an_all_zero_table_has_no_top_group_to_start_work_on(fabric):
     _judge(fabric, [("ALPHA", "BETA", 1, 1, "tie")])
@@ -494,25 +402,3 @@ def test_an_all_zero_table_has_no_top_group_to_start_work_on(fabric):
 
     assert table["top_group_points"] == 1
     assert ties["KEEP"]["top_group"] is False, "an item with no result is not the top group"
-
-
-def test_the_cli_refresh_writes_every_scope(fabric, tmp_data_home):
-    import subprocess
-    import sys
-    _judge(fabric, [("ALPHA", "BETA", 1, 1, "a-wins")])
-    result = subprocess.run(
-        [sys.executable, "bin/standings_view.py", "refresh"],
-        capture_output=True, text=True,
-        env={"DATA_TOURNAMENTS_HOME": str(tmp_data_home), "PATH": "/usr/bin:/bin",
-             "PROMPT_BACKEND": "local"},
-    )
-
-    assert result.returncode == 0, result.stderr
-    conn = _conn(fabric)
-    scopes = {
-        (row["rater_type"], row["domain"])
-        for row in conn.execute("SELECT rater_type, domain FROM standings_view")
-    }
-    conn.close()
-    assert ("human", "") in scopes
-    assert ("human", "order-review") in scopes

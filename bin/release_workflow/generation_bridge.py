@@ -1,58 +1,39 @@
-"""Bridge between Temporal activities and the generation/judging pipeline.
-
-Deliberately imports NO temporalio and lazy-imports the generation stack:
-
-- Activities (bin/release_workflow/activities.py) run in a worker venv that
-  has temporalio but may lack the generation deps (dspy etc.).
-- The root test suite has the generation deps but not temporalio.
-
-Putting the real logic here keeps it testable in the root suite and lets
-the activity remain a thin, retry-annotated wrapper. Failures are encoded
-in the returned dict (never raised past the boundary) so the workflow's
-judging gate — not an activity retry storm — decides the outcome.
-"""
+"""Temporal-free bridge to the generation/judging pipeline (lazy-imports the generation stack): activities run in a worker venv that may lack dspy, the root suite lacks temporalio. Failures are encoded in the returned dict, never raised, so the judging gate decides the outcome."""
 from __future__ import annotations
 
 from typing import Any
 
-def run_generation(domain: str, *, limit: int | None = None) -> dict[str, Any]:
-    """Run the REAL work-order generation pipeline for ``domain``.
 
-    Returns a plain JSON-safe dict (Temporal payload friendly):
-      work_order_ids  synthetic stable ids (generation does not mint ids;
-                      pairs land in pending_judgement for the judge UI)
-      generated/enqueued/errors/failures/aborted_reason  from GenerateResult
-      summary         one human line for stage detail
-      unavailable     non-empty when the generation stack cannot run here
-                      (missing deps / import failure) — an honest signal,
-                      never fake success
-    """
+def _empty(**fields: Any) -> dict[str, Any]:
+    return {
+        "work_order_ids": [],
+        "generated": 0,
+        "enqueued": 0,
+        "errors": 0,
+        "failures": {},
+        "aborted_reason": "",
+        "unavailable": "",
+        **fields,
+    }
+
+def run_generation(domain: str, *, limit: int | None = None) -> dict[str, Any]:
+    """JSON-safe dict: work_order_ids (synthetic stable ids; pairs land in pending_judgement), generated/enqueued/errors/failures/aborted_reason from GenerateResult, summary, and ``unavailable`` (non-empty when the stack cannot run here)."""
     try:
         from bin import generate_cards
     except Exception as exc:
-        return {
-            "work_order_ids": [],
-            "generated": 0,
-            "enqueued": 0,
-            "errors": 0,
-            "failures": {},
-            "aborted_reason": "",
-            "unavailable": f"generation stack unavailable: {type(exc).__name__}: {exc}",
-            "summary": "generation unavailable in this worker environment",
-        }
+        return _empty(
+            unavailable=f"generation stack unavailable: {type(exc).__name__}: {exc}",
+            summary="generation unavailable in this worker environment",
+        )
     try:
         result = generate_cards.run(domain, limit=limit, artifact="work-order")
     except Exception as exc:
-        return {
-            "work_order_ids": [],
-            "generated": 0,
-            "enqueued": 0,
-            "errors": 1,
-            "failures": {"error": 1},
-            "aborted_reason": f"{type(exc).__name__}: {exc}",
-            "unavailable": "",
-            "summary": f"generation failed: {type(exc).__name__}: {exc}",
-        }
+        return _empty(
+            errors=1,
+            failures={"error": 1},
+            aborted_reason=f"{type(exc).__name__}: {exc}",
+            summary=f"generation failed: {type(exc).__name__}: {exc}",
+        )
     ids = [f"wo-{domain}-{i + 1}" for i in range(result.cards_generated)]
     breakdown = (
         " [" + ", ".join(f"{k}={v}" for k, v in sorted(result.failures.items())) + "]"
@@ -85,16 +66,7 @@ def gate_verdict(
     errors: int = 0,
     generated: int = 0,
 ) -> tuple[bool, float, str]:
-    """Batch-level judging gate: (passed, score, rationale).
-
-    HONEST gate semantics (replaces the auto-pass-at-0.92 stub):
-      - systemic abort (provider down/unauthenticated)  -> FAIL
-      - generation stack unavailable in the worker      -> FAIL
-      - zero work orders produced                       -> FAIL
-      - otherwise pass with score = success ratio; the LLM tournament
-        judging of the enqueued pairs happens in the judge UI /
-        drain_llm_queue — that verdict is deliberately NOT faked here.
-    """
+    """(passed, score, rationale): systemic abort, stack unavailable, or zero work orders -> FAIL; otherwise pass with score = success ratio (pair judging happens in the judge UI / drain_llm_queue)."""
     if aborted_reason:
         return False, 0.0, f"generation aborted systemically: {aborted_reason}"
     if unavailable:

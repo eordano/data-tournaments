@@ -4,7 +4,8 @@ set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/_env.sh"
 
 if [ -n "${HARNESS_SLOT:-}" ]; then
-  LABEL="$1"; shift
+  LABEL="$1"
+  shift
   INPUTS=("$@")
   SLOT="$HARNESS_SLOT"
   OUTFILE="$HARNESS_OUTFILE"
@@ -15,9 +16,18 @@ else
   PARALLEL=1
   while [ $# -gt 0 ]; do
     case "$1" in
-      -p|--parallelism) PARALLEL="$2"; shift 2 ;;
-      --) shift; break ;;
-      -*) echo "unknown flag: $1" >&2; exit 64 ;;
+      -p | --parallelism)
+        PARALLEL="$2"
+        shift 2
+        ;;
+      --)
+        shift
+        break
+        ;;
+      -*)
+        echo "unknown flag: $1" >&2
+        exit 64
+        ;;
       *) break ;;
     esac
   done
@@ -27,11 +37,14 @@ else
     exit 64
   fi
 
-  LABEL="$1"; shift
+  LABEL="$1"
+  shift
   INPUTS=("$@")
 
-  OUTFILE=$(mktemp -t hermes-submit.XXXXXX.md); rm -f "$OUTFILE"
-  WINNER_FILE=$(mktemp -t hermes-winner.XXXXXX.json); rm -f "$WINNER_FILE"
+  OUTFILE=$(mktemp -t hermes-submit.XXXXXX.md)
+  rm -f "$OUTFILE"
+  WINNER_FILE=$(mktemp -t hermes-winner.XXXXXX.json)
+  rm -f "$WINNER_FILE"
 
   PICKED=""
   for i in $(seq 0 $((PARALLEL - 1))); do
@@ -84,7 +97,13 @@ else
 You are judging a match. Tools: read_file(path), pick_winner(winner_id, reasoning, markdown). No others.
 
 ### Inputs
-$(i=1; for p in "${INPUTS[@]}"; do printf '  %d. %s\n' "$i" "$p"; i=$((i+1)); done)
+$(
+    i=1
+    for p in "${INPUTS[@]}"; do
+      printf '  %d. %s\n' "$i" "$p"
+      i=$((i + 1))
+    done
+  )
 
 Read each input fully via read_file. Decide which input wins based on the
 tournament criteria, then call pick_winner with winner_id (1 or 2),
@@ -94,31 +113,29 @@ fi
 
 LOG="$DATA_HOME/sessions/$(basename "$OUTFILE").log"
 
+die() {
+  echo "ERROR: $1" >&2
+  tail -40 "$LOG" >&2
+  exit "$2"
+}
+
 HERMES_ARGS=(chat -q "$PROMPT" -Q -t "$SERVER_NAME" --yolo --max-turns 20 --source tool)
 
 HERMES_CMD_RAW="${TOURNAMENT_HERMES_CMD:-nix run ~/projects/sandboxed-agents#hermes --}"
 HERMES_CMD_RAW="${HERMES_CMD_RAW//\~\//$HOME/}"
 # shellcheck disable=SC2206  # intentional word-splitting: argv from env string
-HERMES_PREFIX=( $HERMES_CMD_RAW )
+HERMES_PREFIX=($HERMES_CMD_RAW)
 
 LANGFUSE_PUBLIC_KEY="${LANGFUSE_PUBLIC_KEY:-}" \
-LANGFUSE_SECRET_KEY="${LANGFUSE_SECRET_KEY:-}" \
-LANGFUSE_HOST="${LANGFUSE_HOST:-https://cloud.langfuse.com}" \
-"${HERMES_PREFIX[@]}" "${HERMES_ARGS[@]}" \
-  >"$LOG" 2>&1 || { echo "ERROR: hermes chat failed (exit $?)" >&2; tail -40 "$LOG" >&2; exit 3; }
+  LANGFUSE_SECRET_KEY="${LANGFUSE_SECRET_KEY:-}" \
+  LANGFUSE_HOST="${LANGFUSE_HOST:-https://cloud.langfuse.com}" \
+  "${HERMES_PREFIX[@]}" "${HERMES_ARGS[@]}" \
+  >"$LOG" 2>&1 || die "hermes chat failed (exit $?)" 3
 
-echo '{}' > "$CONFIG"
+echo '{}' >"$CONFIG"
 
-if [ ! -s "$OUTFILE" ]; then
-  echo "ERROR: agent never called pick_winner() — OUTFILE empty (slot $SLOT)" >&2
-  tail -40 "$LOG" >&2
-  exit 1
-fi
-if [ ! -s "$WINNER_FILE" ]; then
-  echo "ERROR: agent never set winner — WINNER_FILE empty (slot $SLOT)" >&2
-  tail -40 "$LOG" >&2
-  exit 1
-fi
+[ -s "$OUTFILE" ] || die "agent never called pick_winner() — OUTFILE empty (slot $SLOT)" 1
+[ -s "$WINNER_FILE" ] || die "agent never set winner — WINNER_FILE empty (slot $SLOT)" 1
 
 SUBMIT=$(cat "$OUTFILE")
 

@@ -1,35 +1,19 @@
 """Derive per-card feedback from human pair verdicts.
 
-Pair verdicts train the judge directly (pairwise preference); they also
-project to card-level quality labels that feed generator-prompt optimization.
-
-The projection is intentionally softer for generator feedback than for judge
-feedback — losing a pair against a strong card does not necessarily mean the
-losing card was bad.
-
-Verdict projection table (see tests/test_feedback.py for the canonical spec):
-
-    a-wins-big  → A: positive 1.0, B: weak     0.4
-    a-wins      → A: positive 0.6, B: neutral  0.0
-    b-wins-big  → A: weak     0.4, B: positive 1.0
-    b-wins      → A: neutral  0.0, B: positive 0.6
-    tie         → both neutral 0.0  (an order that does not matter says
-                  nothing about either card's quality)
-    discard-a   → A: negative 1.0, B: unknown  0.0
-    discard-b   → A: unknown  0.0, B: negative 1.0
-    skip        → both unknown  0.0  (no training signal)
-
-A discard is per-side, so it labels ONLY the side it ejects: the survivor of
-a discarded pairing is `unknown`, never `weak`, because nothing was
-established about it. Same rule the swiss engine applies when it declines to
-record a result for it.
-
-reason_tags on the judgement may be side-specific:
-    [{"side": "a"|"b"|"pair", "tag": "..."}]
-A `"pair"` tag attaches to both sides.
+Generator feedback is softer than judge feedback: losing to a strong card is `weak`,
+not negative; tie is neutral for both; a discard labels ONLY the ejected side, the
+survivor is `unknown` (same rule as the swiss engine); skip is unknown for both.
+Canonical projection table: tests/test_feedback.py. reason_tags may be side-specific
+([{"side": "a"|"b"|"pair", "tag": ...}]; "pair" attaches to both).
 """
 from __future__ import annotations
+
+import json
+import os
+import sqlite3
+from pathlib import Path
 from typing import TypedDict
+
 
 class CardFeedback(TypedDict):
     quality: str
@@ -95,30 +79,17 @@ def _split_tags(reason_tags: list[dict]) -> tuple[list[str], list[str]]:
     for entry in reason_tags:
         side = entry.get("side")
         tag = entry.get("tag")
-        if not tag:
-            continue
-        if side == "a":
+        if tag and side in ("a", "pair"):
             a.append(tag)
-        elif side == "b":
-            b.append(tag)
-        elif side == "pair":
-            a.append(tag)
+        if tag and side in ("b", "pair"):
             b.append(tag)
     return a, b
 
 def list_card_feedback_for_domain(domain_name: str, *, min_weight: float = 0.0) -> list[dict]:
-    import json
-    import sqlite3
-    from pathlib import Path
-    import os
-
-    home = Path(os.environ.get("DATA_TOURNAMENTS_HOME", "/tmp/data-tournaments"))
-    db_path = home / "judgements.db"
+    db_path = Path(os.environ.get("DATA_TOURNAMENTS_HOME", "/tmp/data-tournaments")) / "judgements.db"
     if not db_path.exists():
         return []
-
     db = sqlite3.connect(db_path)
-
     sql = """
     SELECT p.trace_payload, s.value AS verdict, s.metadata
     FROM pending_judgement p

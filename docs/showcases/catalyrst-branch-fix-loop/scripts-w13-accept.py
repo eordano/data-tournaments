@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Wave-13 acceptance: drive the six UX surfaces on :4112, screenshot each."""
+"""Drive the six UX surfaces on :4112, screenshot each."""
 import os
 import sys
 

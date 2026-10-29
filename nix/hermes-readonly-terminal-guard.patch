@@ -1,0 +1,111 @@
+--- a/agent/tool_guardrails.py
++++ b/agent/tool_guardrails.py
+@@ -9,6 +9,8 @@ from __future__ import annotations
+ 
+ import hashlib
+ import json
++import shlex
++import re
+ from collections import deque
+ from dataclasses import asdict, dataclass, field, fields
+ from typing import Any, Mapping
+@@ -304,6 +306,55 @@ _LOOP_CAPS: dict[str, tuple[str, str, str]] = {
+ }
+ 
+ 
++def is_read_only_terminal(tool_name: str, args: Mapping[str, Any]) -> bool:
++    if tool_name != "terminal" or args.get("background"):
++        return False
++    command = args.get("command")
++    if isinstance(command, str):
++        command = re.sub(r"2> ?/dev/null(?=$|[\s|&])", "", command)
++    if not isinstance(command, str) or any(c in command for c in "\n\r;<>`$"):
++        return False
++    try:
++        lexer = shlex.shlex(command, posix=True, punctuation_chars="|&")
++        lexer.whitespace_split = True
++        lexer.commenters = ""
++        words = list(lexer)
++    except ValueError:
++        return False
++    if not words:
++        return False
++    if any(w in {"&", "&&&", "|||"} for w in words):
++        return False
++    if any(w in {"|", "&&", "||"} for w in words):
++        groups = [[]]
++        for word in words:
++            if word in {"|", "&&", "||"}:
++                groups.append([])
++            else:
++                groups[-1].append(word)
++        if any(not group for group in groups):
++            return False
++        return all(is_read_only_terminal("terminal", {"command": shlex.join(group)}) for group in groups)
++    if words[0] == "xargs":
++        return len(words) > 1 and words[1] == "grep"
++    if words[0] in {"head", "grep", "echo"}:
++        return True
++    if words[0] == "sed":
++        return len(words) == 3 and words[1] == "-n" and re.fullmatch(r"[0-9]+(?:,[0-9]+)?p", words[2]) is not None
++    if words[0] == "find":
++        return not any(w in {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"} for w in words[1:])
++    if words[0] != "git":
++        return False
++    tail = words[1:]
++    if tail[:1] == ["--no-pager"]:
++        tail = tail[1:]
++    if tail[:1] == ["-C"] and len(tail) >= 3:
++        tail = tail[2:]
++    if not tail or tail[0] not in {"status", "diff", "show", "log", "ls-files", "rev-parse", "grep"}:
++        return False
++    return not any(w.startswith(("--out", "--ext", "--text", "--open", "-O")) for w in tail[1:])
++
++
+ class ToolCallGuardrailController:
+     """Per-turn controller for repeated failed/non-progressing tool calls."""
+ 
+@@ -367,7 +418,7 @@ class ToolCallGuardrailController:
+         exact_count = 0 if self._progress_since_failure.get(signature) else self._exact_failure_counts.get(signature, 0)
+         if exact_count >= self.config.exact_failure_block_after:
+             return self._decide("block", "repeated_exact_failure_block", tool_name, exact_count, signature)
+-        record = self._no_progress.get(signature) if self._is_idempotent(tool_name) else None
++        record = self._no_progress.get(signature) if self._is_idempotent(tool_name, args) else None
+         if record is not None and record[1] >= self.config.no_progress_block_after:
+             return self._decide("block", "idempotent_no_progress_block", tool_name, record[1], signature)
+         return allow
+@@ -417,14 +468,20 @@ class ToolCallGuardrailController:
+         self._same_tool_failure_counts.pop(tool_name, None)
+         # A successful mutation is progress for every failing signature still counted
+         # this turn. Pure loops never mutate between attempts, so the replay detector keeps its teeth.
+-        if tool_name in PROGRESS_RESET_TOOL_NAMES or file_mutation_result_landed(tool_name, result):
++        if (tool_name in PROGRESS_RESET_TOOL_NAMES and not is_read_only_terminal(tool_name, args)) or file_mutation_result_landed(tool_name, result):
+             self._progress_since_failure.update(dict.fromkeys(self._exact_failure_counts, True))
+             self._same_tool_failure_counts.clear()
+-        if not self._is_idempotent(tool_name):
++            self._no_progress.clear()
++        if not self._is_idempotent(tool_name, args):
+             self._no_progress.pop(signature, None)
+             return ToolGuardrailDecision(tool_name=tool_name, signature=signature)
+ 
+-        result_hash = _result_hash(result, tool_name)
++        observed = safe_json_loads(result or "") if is_read_only_terminal(tool_name, args) else None
++        if isinstance(observed, dict):
++            observed = {k: v for k, v in observed.items() if k not in {"duration", "duration_ms", "elapsed", "elapsed_seconds", "wall_time_seconds"}}
++            result_hash = _result_hash(json.dumps(observed))
++        else:
++            result_hash = _result_hash(result, tool_name)
+         previous = self._no_progress.get(signature)
+         repeat_count = previous[1] + 1 if previous is not None and previous[0] == result_hash else 1
+         self._no_progress[signature] = (result_hash, repeat_count)
+@@ -432,8 +489,8 @@ class ToolCallGuardrailController:
+             return self._decide("warn", "idempotent_no_progress_warning", tool_name, repeat_count, signature)
+         return ToolGuardrailDecision(tool_name=tool_name, count=repeat_count, signature=signature)
+ 
+-    def _is_idempotent(self, tool_name: str) -> bool:
+-        return tool_name not in self.config.mutating_tools and tool_name in self.config.idempotent_tools
++    def _is_idempotent(self, tool_name: str, args: Mapping[str, Any]) -> bool:
++        return is_read_only_terminal(tool_name, args) or (tool_name not in self.config.mutating_tools and tool_name in self.config.idempotent_tools)
+ 
+     def observe_call(
+         self, tool_name: str, args: Mapping[str, Any] | None, result: str | None,

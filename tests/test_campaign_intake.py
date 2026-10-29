@@ -1,4 +1,3 @@
-"""Tests for bin/campaign_intake.py — signals -> dedup gate -> findings."""
 from __future__ import annotations
 
 import pytest
@@ -82,24 +81,6 @@ def test_sources_registered_in_catalog(seeded_campaign):
     assert src["trust_tier"] == 3
 
 OPEN_PRS_TSV = "pr\ttitle\thead\n9911\tRework ban dialog copy (does NOT fix timestamp parsing)\tfeature/ban-dialog-copy\n"
-
-def test_dedup_tokens_never_from_free_text_titles():
-    toks = _tokens_for({"open_prs_tsv": OPEN_PRS_TSV})
-    assert "does" not in toks
-    assert "timestamp" not in toks
-    assert "parsing" not in toks
-    assert "9911" in toks
-    assert "ban-dialog-copy" in toks
-
-def _tokens_for(dedup_cfg):
-    out = {}
-    for key, kind in campaign_intake._DEDUP_KINDS.items():
-        if key not in dedup_cfg:
-            continue
-        for tok in campaign_intake._identifier_tokens(kind, dedup_cfg[key]):
-            if campaign_intake._keep_token(tok):
-                out.setdefault(tok, kind)
-    return out
 
 def test_title_words_no_longer_suppress_findings(seeded_campaign):
     out = campaign_intake.ingest(

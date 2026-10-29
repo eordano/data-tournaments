@@ -1,13 +1,14 @@
-"""DSPy program: draft a new domain (name + generator + judge prompts) from
-a one-line description plus a peek at a few corpus samples.
-"""
+"""DSPy program: draft a domain (name + generator + judge prompts) from a description
+and a few corpus samples."""
 from __future__ import annotations
+
 import re
 from dataclasses import dataclass
 
 import dspy
 
 from bin import prompts as _prompts
+
 
 @dataclass
 class DomainDraft:
@@ -55,9 +56,7 @@ class DomainBuilder(dspy.Module):
         except LookupError:
             from bin.judgement import SEED_DOMAIN_BUILDER_INSTRUCTIONS
             instructions = SEED_DOMAIN_BUILDER_INSTRUCTIONS
-        self.signature = DomainBuilderSig.with_instructions(
-            instructions
-        )
+        self.signature = DomainBuilderSig.with_instructions(instructions)
         self.predictor = dspy.Predict(self.signature)
 
     def draft(self, *, description: str, corpus_kind: str,

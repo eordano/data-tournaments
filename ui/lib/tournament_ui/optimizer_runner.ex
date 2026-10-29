@@ -1,15 +1,5 @@
 defmodule TournamentUi.OptimizerRunner do
-  @moduledoc """
-  Spawn `bin/optimize.py` / `bin/generate_cards.py` (or any script) as an OS
-  process via `Port`, keep its status and a bounded log tail in a public job
-  registry, and broadcast progress over Phoenix.PubSub.
-
-  Jobs are durable relative to LiveViews: navigating away neither cancels a
-  running OS process nor loses its log — any LiveView can re-subscribe on
-  mount and restore the latest job for its `source` from the registry.
-
-  Per-`rubric_lock` locking ensures only one job runs at a time per lock.
-  """
+  @moduledoc "Run a script as a `Port` with status + bounded log in a public ETS registry and PubSub progress; jobs outlive LiveViews (re-subscribe by `source`), one job per `rubric_lock`."
 
   use GenServer
 
@@ -19,18 +9,7 @@ defmodule TournamentUi.OptimizerRunner do
   @log_tail 200
 
   defmodule Tables do
-    @moduledoc """
-    Supervised owner of the runner's named ETS tables, and lifecycle watchdog
-    for runner processes.
-
-    ETS tables die with their creating process. Without a stable owner, the
-    first LiveView to start a job would own the registry and take it down on
-    navigation — exactly the data loss the registry exists to prevent.
-
-    It also monitors every runner pid: if a runner dies without reporting an
-    exit status, the watchdog marks the job failed and releases the lock so
-    the UI can never show "running…" forever for a dead job.
-    """
+    @moduledoc "Supervised owner of the ETS tables (so a navigating LiveView cannot take the registry down) and watchdog that marks a dead runner failed and releases its lock."
     use GenServer
 
     def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
@@ -38,7 +17,6 @@ defmodule TournamentUi.OptimizerRunner do
     @doc "Monitor a runner pid so its job cannot stay running after death."
     def watch(pid, lock, meta) do
       case GenServer.whereis(__MODULE__) do
-        # Isolated unit tests may bypass the app supervision tree.
         nil -> :ok
         _ -> GenServer.cast(__MODULE__, {:watch, pid, lock, meta})
       end
@@ -65,9 +43,6 @@ defmodule TournamentUi.OptimizerRunner do
 
       with {lock, meta} <- entry,
            [{^lock, %{status: :running} = job}] <- :ets.lookup(:optimizer_runner_jobs, lock) do
-        # Runner died without an exit report (crash/kill). Normal completion
-        # already flipped status to :finished, so this branch never fires
-        # for healthy jobs.
         :ets.insert(
           :optimizer_runner_jobs,
           {lock, %{job | status: :finished, exit_status: {:died, reason}}}
@@ -88,20 +63,9 @@ defmodule TournamentUi.OptimizerRunner do
     def handle_info(_other, refs), do: {:noreply, refs}
   end
 
-  # ── public API ─────────────────────────────────────────────────────────
-
   def topic, do: @topic
 
-  @doc """
-  Start a job. Options:
-
-    * `:rubric_lock` — lock key; only one job per key runs at a time
-    * `:meta` — map describing the job (`:source`, `:kind`, `:domain`, …);
-      broadcast with every event and stored in the registry
-    * `:cd` — working directory
-    * `:parent` — legacy: also send `{:optimizer_line, line}` /
-      `{:optimizer_exit, status}` to this pid
-  """
+  @doc "Start a job. Options: `:rubric_lock`, `:meta` (`:source`, `:kind`, `:domain`… broadcast and stored), `:cd`, `:parent` (legacy `{:optimizer_line, line}` / `{:optimizer_exit, status}` messages)."
   def start(executable, args, opts)
       when is_binary(executable) and is_list(args) and is_list(opts) do
     rubric_lock = Keyword.get(opts, :rubric_lock, :default)
@@ -172,8 +136,6 @@ defmodule TournamentUi.OptimizerRunner do
     Enum.find(jobs(), &(&1.meta[:source] == source))
   end
 
-  # ── GenServer ──────────────────────────────────────────────────────────
-
   @impl true
   def init(%{executable: exe, args: args} = s) do
     port_opts =
@@ -225,13 +187,9 @@ defmodule TournamentUi.OptimizerRunner do
     broadcast({:optimizer_exit, state.rubric_lock, state.meta, status})
     if state.parent, do: send(state.parent, {:optimizer_exit, status})
 
-    # The registry keeps the finished job (status + log tail) so a LiveView
-    # mounted later can still show the outcome; only the lock is released.
     if :ets.whereis(@locks) != :undefined, do: :ets.delete(@locks, state.rubric_lock)
     {:stop, :normal, state}
   end
-
-  # ── internals ──────────────────────────────────────────────────────────
 
   defp record_line(lock, line) do
     update_job(lock, fn job ->
@@ -257,10 +215,6 @@ defmodule TournamentUi.OptimizerRunner do
   end
 
   defp ensure_tables do
-    # Normal path: tables already exist, owned by the supervised
-    # OptimizerRunner.Tables process. The fallback creation only serves
-    # isolated unit tests that bypass the application supervision tree —
-    # and inherits their transient ownership, which is fine there.
     case GenServer.whereis(Tables) do
       nil ->
         for table <- [@locks, @jobs],

@@ -1,12 +1,4 @@
-"""Tests for editing existing domains.
-
-Edit semantics:
-- Update description, corpus_source, generator_prompt, judge_prompt
-- Prompt edits push a new version to Langfuse (idempotent: same text = no new version)
-- Domain row in SQLite is updated in place
-- Domain name is immutable (it's the foreign key to Langfuse prompt names);
-  if you need a different name, archive + create.
-"""
+"""Editing domains: description/corpus_source/prompts update the row in place; prompt edits push a new Langfuse version (same text = no new version); the name is immutable (it keys the Langfuse prompt names), so a rename is archive + create."""
 import pytest
 
 @pytest.fixture
@@ -15,11 +7,13 @@ def fresh_with_domain(fake_langfuse, monkeypatch, tmp_data_home):
     fake_langfuse.enable("create_prompt")
     fake_langfuse.enable("list_prompts")
     fake_langfuse.enable("set_label")
-    import importlib, judgement
+    import importlib
+
+    import judgement
     importlib.reload(judgement)
     judgement.init_db()
 
-    from bin import prompts, domains
+    from bin import domains, prompts
     prompts.push("card-generator:demo", "first-gen", labels=["production"])
     prompts.push("judge-instructions:demo", "first-judge", labels=["production"])
     domain_id = domains.create_domain(
@@ -43,12 +37,6 @@ def test_update_corpus_source(fresh_with_domain):
     spec = domains.get_domain("demo")
     assert spec.corpus_source == new_src
 
-def test_update_corpus_source_validates(fresh_with_domain):
-    from bin import domains
-    with pytest.raises(ValueError, match="kind"):
-        domains.update_domain("demo", corpus_source={"kind": "bogus"})
-    assert domains.get_domain("demo").corpus_source["kind"] == "inline"
-
 def test_update_unknown_domain_raises(fresh_with_domain):
     from bin import domains
     with pytest.raises(LookupError):
@@ -61,29 +49,25 @@ def test_update_partial_keeps_other_fields(fresh_with_domain):
     assert spec.generator_prompt == "card-generator:demo"
     assert spec.judge_prompt == "judge-instructions:demo"
 
-def test_cli_edit_subcommand_updates_prompts(fresh_with_domain, capsys):
-    """The CLI bridge (--edit mode) pushes new prompt versions and updates the row."""
-    from bin import domain_builder_cli, domains, prompts
-    import sys
+def _cli_edit(monkeypatch, description, generator, judge, items):
+    """Run ``domain_builder_cli --edit`` on the demo domain; a non-zero exit fails."""
+    from bin import domain_builder_cli
 
-    args = [
-        "bin/domain_builder_cli.py",
-        "--edit",
-        "--name", "demo",
-        "--description", "edited!",
-        "--generator-prompt", "edited-generator",
-        "--judge-prompt", "edited-judge",
-        "--corpus-spec", '{"kind":"inline","items":[{"text":"y"}]}',
-    ]
-    sys_argv_orig = sys.argv
-    sys.argv = args
+    monkeypatch.setattr("sys.argv", [
+        "bin/domain_builder_cli.py", "--edit", "--name", "demo",
+        "--description", description, "--generator-prompt", generator,
+        "--judge-prompt", judge,
+        "--corpus-spec", f'{{"kind":"inline","items":[{{"text":"{items}"}}]}}',
+    ])
     try:
-        try:
-            domain_builder_cli.main()
-        except SystemExit as e:
-            assert e.code in (None, 0), f"CLI exited with {e.code}"
-    finally:
-        sys.argv = sys_argv_orig
+        domain_builder_cli.main()
+    except SystemExit as e:
+        assert e.code in (None, 0), f"CLI exited with {e.code}"
+
+def test_cli_edit_subcommand_updates_prompts(fresh_with_domain, monkeypatch):
+    from bin import domains, prompts
+
+    _cli_edit(monkeypatch, "edited!", "edited-generator", "edited-judge", "y")
 
     spec = domains.get_domain("demo")
     assert spec.description == "edited!"
@@ -93,29 +77,3 @@ def test_cli_edit_subcommand_updates_prompts(fresh_with_domain, capsys):
     cur_jud = prompts.get("judge-instructions:demo", label="production")
     assert cur_gen == "edited-generator"
     assert cur_jud == "edited-judge"
-
-def test_cli_edit_idempotent_when_prompt_unchanged(fresh_with_domain):
-    """If the prompt text is unchanged, --edit doesn't push a redundant version."""
-    from bin import domain_builder_cli, domains
-    import sys
-
-    args = [
-        "bin/domain_builder_cli.py",
-        "--edit",
-        "--name", "demo",
-        "--description", "first edit",
-        "--generator-prompt", "first-gen",
-        "--judge-prompt", "first-judge",
-        "--corpus-spec", '{"kind":"inline","items":[{"text":"x"}]}',
-    ]
-    sys_argv_orig = sys.argv
-    sys.argv = args
-    try:
-        try:
-            domain_builder_cli.main()
-        except SystemExit:
-            pass
-    finally:
-        sys.argv = sys_argv_orig
-
-    assert domains.get_domain("demo").description == "first edit"

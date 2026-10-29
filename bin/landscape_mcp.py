@@ -1,43 +1,22 @@
 #!/usr/bin/env python3
 """Landscape MCP server v1 — Resources + Tools subset (stdio JSON-RPC).
 
-Implements the v1 surface of docs/specs/landscape-mcp-v1.md: the
-``initialize`` handshake, ``resources/list`` / ``resources/read`` for the
-landscape:// resource set, and ``tools/list`` / ``tools/call`` for the
-assemble_pack / inspect_run / signal_approval subset.
+docs/specs/landscape-mcp-v1.md: ``initialize``, ``resources/list``/``resources/read``
+for landscape://, ``tools/list``/``tools/call`` for assemble_pack / inspect_run /
+signal_approval. The ``mcp`` package is not importable here, so this is a stdlib
+JSON-RPC 2.0 loop (bin/hermes_mcp_server.py convention): stdout carries ONLY frames,
+diagnostics go to stderr.
 
-PROTOCOL IMPLEMENTATION PATH: the python ``mcp`` package is NOT importable
-in this dev shell, so this module speaks the MCP protocol subset directly
-over stdin/stdout using a stdlib JSON-RPC 2.0 loop (json + sys), following
-the convention set by bin/hermes_mcp_server.py. stdout carries ONLY
-JSON-RPC frames; diagnostics go to stderr. No network, no LM.
+R1 digest-addressed resources are immutable and served verbatim; mutable entities
+carry ``updated_at``. R2 evidence payloads always carry ``trust_tier`` (row int +
+payload enum). R3 packs are served only by digest, never enumerated. T1/T2 tools are
+deny-by-default, scoped by ``--capabilities`` (comma-separated allowlist, default
+empty); out-of-set calls get CAPABILITY_DENIED. T3 ``signal_approval`` always
+hard-errors (human-only). T4 ``launch_sandbox`` is not in v1. S1 secret-looking keys
+are redacted recursively; secrets are named, never valued. Catalog reads go through
+bin.catalog (reader, never writer).
 
-Spec rules enforced here
-------------------------
-R1  Digest-addressed resources (snapshots, packs, evidence) are immutable
-    and served verbatim as stored; mutable entities (projects, sources)
-    carry ``updated_at`` in their payloads.
-R2  Evidence payloads always carry ``trust_tier`` — never stripped, present
-    both at the row level (int) and inside the canonical payload (enum str).
-R3  Packs are served ONLY by digest, exactly as assembled (role-shaped at
-    assembly time). There is no pack index and no "unfiltered pack" URI.
-T1/T2  Tools are capability-scoped and deny-by-default: the session's
-    capability set comes from ``--capabilities`` (comma-separated allowlist,
-    default empty). ``tools/list`` shows only in-capability tools;
-    ``tools/call`` outside the set is rejected with CAPABILITY_DENIED.
-T3  ``signal_approval`` is HUMAN-ONLY: approvals authenticate a human
-    Phoenix principal (session token in ``_meta``), which this v1 server
-    cannot do — every call gets a hard error, capability or not.
-T4  ``launch_sandbox`` is not part of the v1 tool subset; its pack-role
-    validation lands with the tool itself.
-S1  No secret values in any response: dict values whose keys look
-    secret-like are redacted recursively before serialization; secrets are
-    referenced by name only.
-
-All catalog reads go through bin.catalog (ADR 0001 §2: Python owns the
-schema; this server is a reader, never a writer).
-
-Usage:  python3 bin/landscape_mcp.py [--capabilities assemble_pack,inspect_run]
+Usage: python3 bin/landscape_mcp.py [--capabilities assemble_pack,inspect_run]
 """
 from __future__ import annotations
 
@@ -46,21 +25,22 @@ import json
 import re
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from bin import catalog  # noqa: E402
+from bin import catalog
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_INFO = {"name": "landscape", "version": "1.0.0"}
 SKILLS_DIR = _REPO_ROOT / "skills"
 ASSEMBLE_PACK_SCRIPT = _REPO_ROOT / "bin" / "assemble_pack.py"
 
-assemble_pack_hook: Optional[Callable[[str, str, str], dict]] = None
+assemble_pack_hook: Callable[[str, str, str], dict] | None = None
 
 METHOD_NOT_FOUND = -32601
 INVALID_PARAMS = -32602
@@ -77,11 +57,7 @@ _SECRET_KEY_RE = re.compile(
 )
 
 def _scrub(obj: Any) -> Any:
-    """Recursively redact values whose keys look secret-like (S1).
-
-    Values are replaced with a name-only reference; nothing resembling the
-    secret value ever reaches stdout.
-    """
+    """S1: recursively replace values under secret-like keys with a name-only reference."""
     if isinstance(obj, dict):
         out = {}
         for k, v in obj.items():
@@ -92,9 +68,7 @@ def _scrub(obj: Any) -> Any:
             else:
                 out[k] = _scrub(v)
         return out
-    if isinstance(obj, list):
-        return [_scrub(v) for v in obj]
-    if isinstance(obj, tuple):
+    if isinstance(obj, (list, tuple)):
         return [_scrub(v) for v in obj]
     return obj
 
@@ -105,7 +79,7 @@ def send(msg: dict) -> None:
 def ok(rid: Any, result: dict) -> None:
     send({"jsonrpc": "2.0", "id": rid, "result": result})
 
-def err(rid: Any, code: int, message: str, data: Optional[dict] = None) -> None:
+def err(rid: Any, code: int, message: str, data: dict | None = None) -> None:
     e: dict = {"code": code, "message": message}
     if data is not None:
         e["data"] = data
@@ -134,64 +108,63 @@ def _text_result(payload: Any, is_error: bool = False) -> dict:
 class ResourceNotFound(LookupError):
     pass
 
-def _project_by_ref(ref: str) -> dict:
-    """Resolve {id} as numeric row id or project name."""
-    if ref.isdigit():
-        for p in catalog.list_projects("active") + catalog.list_projects("archived"):
-            if p["id"] == int(ref):
-                return p
-        raise ResourceNotFound(f"no project with id {ref}")
+def _lookup(getter: Callable[[str], dict], ref: str) -> dict:
     try:
-        return catalog.get_project(ref)
+        return getter(ref)
     except LookupError as e:
         raise ResourceNotFound(str(e))
 
+def _all_projects() -> list[dict]:
+    return catalog.list_projects("active") + catalog.list_projects("archived")
+
+def _project_by_ref(ref: str) -> dict:
+    """Resolve {id} as numeric row id or project name."""
+    if ref.isdigit():
+        for p in _all_projects():
+            if p["id"] == int(ref):
+                return p
+        raise ResourceNotFound(f"no project with id {ref}")
+    return _lookup(catalog.get_project, ref)
+
 def read_projects_index(_rest: str) -> Any:
-    out = []
-    for p in catalog.list_projects("active"):
-        components = catalog.list_components(p["name"])
-        sources = catalog.list_sources(p["name"])
-        out.append(
+    return {
+        "projects": [
             {
                 "id": p["id"],
                 "name": p["name"],
-                "components": [c["name"] for c in components],
-                "source_count": len(sources),
+                "components": [c["name"] for c in catalog.list_components(p["name"])],
+                "source_count": len(catalog.list_sources(p["name"])),
                 "updated_at": p.get("updated_at"),
             }
-        )
-    return {"projects": out}
+            for p in catalog.list_projects("active")
+        ]
+    }
 
 def read_project(ref: str) -> Any:
     p = _project_by_ref(ref)
-    name = p["name"]
-    entry = dict(p)
-    entry["components"] = catalog.list_components(name)
-    entry["sources"] = catalog.list_sources(name)
-    entry["capabilities"] = catalog.list_capabilities()
-    entry["environments"] = catalog.list_environments()
-    entry["policies"] = catalog.list_policies()
-    return entry
+    return {
+        **p,
+        "components": catalog.list_components(p["name"]),
+        "sources": catalog.list_sources(p["name"]),
+        "capabilities": catalog.list_capabilities(),
+        "environments": catalog.list_environments(),
+        "policies": catalog.list_policies(),
+    }
 
 def read_source(ref: str) -> Any:
     if not ref.isdigit():
         raise ResourceNotFound(f"source id must be numeric, got {ref!r}")
     sid = int(ref)
-    for p in catalog.list_projects("active") + catalog.list_projects("archived"):
+    for p in _all_projects():
         for s in catalog.list_sources(p["name"]) + catalog.list_sources(
             p["name"], "archived"
         ):
             if s["id"] == sid:
-                s = dict(s)
-                s["project"] = p["name"]
-                return s
+                return {**s, "project": p["name"]}
     raise ResourceNotFound(f"no source with id {sid}")
 
 def read_snapshot(digest: str) -> Any:
-    try:
-        row = catalog.get_landscape_snapshot(digest)
-    except LookupError as e:
-        raise ResourceNotFound(str(e))
+    row = _lookup(catalog.get_landscape_snapshot, digest)
     return {
         "digest": row["digest"],
         "project_id": row["project_id"],
@@ -201,10 +174,7 @@ def read_snapshot(digest: str) -> Any:
     }
 
 def read_pack(digest: str) -> Any:
-    try:
-        row = catalog.get_context_pack(digest)
-    except LookupError as e:
-        raise ResourceNotFound(str(e))
+    row = _lookup(catalog.get_context_pack, digest)
     return {
         "digest": row["digest"],
         "role": row["role"],
@@ -214,10 +184,7 @@ def read_pack(digest: str) -> Any:
     }
 
 def read_evidence(ref: str) -> Any:
-    try:
-        row = catalog.get_evidence_ref(ref)
-    except LookupError as e:
-        raise ResourceNotFound(str(e))
+    row = _lookup(catalog.get_evidence_ref, ref)
     payload = json.loads(row["body"])
     assert "trust_tier" in payload, "R2 violation: evidence payload lost trust_tier"
     return {
@@ -246,85 +213,68 @@ def _parse_frontmatter(text: str) -> dict:
 
 def read_skills_index(_rest: str) -> Any:
     skills = []
-    if SKILLS_DIR.is_dir():
-        for skill_md in sorted(SKILLS_DIR.glob("*/SKILL.md")):
-            meta = _parse_frontmatter(skill_md.read_text(encoding="utf-8"))
-            skills.append(
-                {
-                    "name": meta.get("name", skill_md.parent.name),
-                    "version": meta.get("version", ""),
-                    "description": meta.get("description", ""),
-                }
-            )
+    for skill_md in sorted(SKILLS_DIR.glob("*/SKILL.md")) if SKILLS_DIR.is_dir() else ():
+        meta = _parse_frontmatter(skill_md.read_text(encoding="utf-8"))
+        skills.append(
+            {
+                "name": meta.get("name", skill_md.parent.name),
+                "version": meta.get("version", ""),
+                "description": meta.get("description", ""),
+            }
+        )
     return {"skills": skills}
+
+_READERS: dict[tuple[str, bool], Callable[[str], Any]] = {
+    ("projects", False): read_projects_index,
+    ("projects", True): read_project,
+    ("sources", True): read_source,
+    ("snapshots", True): read_snapshot,
+    ("packs", True): read_pack,
+    ("evidence", True): read_evidence,
+    ("skills", False): read_skills_index,
+}
 
 def read_resource(uri: str) -> dict:
     """Dispatch a landscape:// URI to its reader. Raises ResourceNotFound."""
     if not uri.startswith("landscape://"):
         raise ResourceNotFound(f"unknown URI scheme: {uri!r}")
-    rest = uri[len("landscape://"):]
-    entity, _, ref = rest.partition("/")
-    if entity == "projects" and not ref:
-        return _json_contents(uri, read_projects_index(ref))
-    if entity == "projects":
-        return _json_contents(uri, read_project(ref))
-    if entity == "sources" and ref:
-        return _json_contents(uri, read_source(ref))
-    if entity == "snapshots" and ref:
-        return _json_contents(uri, read_snapshot(ref))
-    if entity == "packs" and ref:
-        return _json_contents(uri, read_pack(ref))
+    entity, _, ref = uri[len("landscape://"):].partition("/")
+    reader = _READERS.get((entity, bool(ref)))
+    if reader is not None:
+        return _json_contents(uri, reader(ref))
     if entity == "packs":
         raise ResourceNotFound(
             "packs are digest-addressed only (landscape://packs/{digest}); "
             "there is no pack index or unfiltered-pack resource (R3)"
         )
-    if entity == "evidence" and ref:
-        return _json_contents(uri, read_evidence(ref))
-    if entity == "skills" and not ref:
-        return _json_contents(uri, read_skills_index(ref))
     raise ResourceNotFound(f"unknown resource URI: {uri!r}")
 
 def list_resources() -> list[dict]:
-    """Enumerable resources: indexes + mutable catalog entities.
-
-    Digest-addressed artifacts (snapshots, packs, evidence) are reachable
-    only through digests obtained from other reads/tools — packs in
-    particular are never enumerated (R3).
-    """
-    resources = [
-        {
-            "uri": "landscape://projects",
-            "name": "Project index",
-            "description": "All active projects: id, name, components, source count",
-            "mimeType": "application/json",
-        },
-        {
-            "uri": "landscape://skills",
-            "name": "Skill index",
-            "description": "Available Agent Skills (name, version, description)",
-            "mimeType": "application/json",
-        },
+    """Indexes + mutable catalog entities; digest-addressed artifacts are reachable only via
+    digests, packs never enumerated (R3)."""
+    rows = [
+        ("projects", "Project index", "All active projects: id, name, components, source count"),
+        ("skills", "Skill index", "Available Agent Skills (name, version, description)"),
     ]
     for p in catalog.list_projects("active"):
-        resources.append(
-            {
-                "uri": f"landscape://projects/{p['id']}",
-                "name": f"Project: {p['name']}",
-                "description": p.get("description") or "",
-                "mimeType": "application/json",
-            }
-        )
+        rows.append((f"projects/{p['id']}", f"Project: {p['name']}", p.get("description") or ""))
         for s in catalog.list_sources(p["name"]):
-            resources.append(
-                {
-                    "uri": f"landscape://sources/{s['id']}",
-                    "name": f"Source: {p['name']}/{s['name']}",
-                    "description": f"{s['kind']} source (trust tier {s['trust_tier']})",
-                    "mimeType": "application/json",
-                }
+            rows.append(
+                (
+                    f"sources/{s['id']}",
+                    f"Source: {p['name']}/{s['name']}",
+                    f"{s['kind']} source (trust tier {s['trust_tier']})",
+                )
             )
-    return resources
+    return [
+        {
+            "uri": f"landscape://{uri}",
+            "name": name,
+            "description": description,
+            "mimeType": "application/json",
+        }
+        for uri, name, description in rows
+    ]
 
 TOOLS: dict[str, dict] = {
     "assemble_pack": {
@@ -450,7 +400,7 @@ def handle_tools_call(rid: Any, params: dict, capabilities: frozenset) -> None:
     handler = TOOL_HANDLERS[name]
     ok(rid, handler(args))
 
-def main(argv: Optional[list[str]] = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="landscape_mcp.py", description=__doc__.splitlines()[0])
     p.add_argument(
         "--capabilities",
@@ -502,14 +452,12 @@ def main(argv: Optional[list[str]] = None) -> int:
                 ok(rid, {"tools": [TOOLS[n] for n in sorted(TOOLS) if n in capabilities]})
             elif method == "tools/call":
                 handle_tools_call(rid, params, capabilities)
-            elif method == "ping":
+            elif method in ("ping", "shutdown"):
                 ok(rid, {})
-            elif method == "shutdown":
-                ok(rid, {})
-                return 0
-            else:
-                if rid is not None:
-                    err(rid, METHOD_NOT_FOUND, f"method not found: {method!r}")
+                if method == "shutdown":
+                    return 0
+            elif rid is not None:
+                err(rid, METHOD_NOT_FOUND, f"method not found: {method!r}")
         except Exception as e:  # noqa: BLE001 — no stack traces on stdout, ever
             print(f"landscape_mcp: {method} raised: {e!r}", file=sys.stderr)
             if rid is not None:

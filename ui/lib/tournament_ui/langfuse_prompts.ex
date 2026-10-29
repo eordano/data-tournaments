@@ -1,12 +1,5 @@
 defmodule TournamentUi.LangfusePrompts do
-  @moduledoc """
-  Unified prompt store used by the UI.
-
-  `PROMPT_BACKEND=local` reads the same `prompts.json` file as the Python
-  runtime. `PROMPT_BACKEND=langfuse` uses the Langfuse API. `auto` selects
-  Langfuse only when both credentials exist. This keeps the editor, runtime,
-  and optimizer on one explicit source of truth.
-  """
+  @moduledoc "Prompt store: `PROMPT_BACKEND=local` reads the Python runtime's `prompts.json`, `langfuse` uses the API, `auto` picks Langfuse only when both credentials exist."
 
   defmodule PromptInfo do
     @moduledoc false
@@ -93,8 +86,6 @@ defmodule TournamentUi.LangfusePrompts do
     end
   end
 
-  # ── Local JSON store ─────────────────────────────────────────────────
-
   defp list_local do
     local_store()
     |> Map.get("prompts", %{})
@@ -179,8 +170,6 @@ defmodule TournamentUi.LangfusePrompts do
     Path.join(home, "prompts.json")
   end
 
-  # ── Langfuse reads ───────────────────────────────────────────────────
-
   defp list_langfuse do
     case do_get("/api/public/v2/prompts", page: 1, limit: 100) do
       {:ok, %{status: 200, body: %{"data" => data}}} ->
@@ -190,8 +179,6 @@ defmodule TournamentUi.LangfusePrompts do
         []
     end
   end
-
-  # ── HTTP plumbing ──────────────────────────────────────────────────────
 
   defp do_get(path, params) do
     req(method: :get, path: path, params: params)
@@ -214,7 +201,6 @@ defmodule TournamentUi.LangfusePrompts do
     |> Req.request()
   end
 
-  # Only stub HTTP in test env. In dev/prod we hit the real Langfuse.
   if Mix.env() == :test do
     defp maybe_test_plug(opts), do: Keyword.put(opts, :plug, {Req.Test, __MODULE__})
   else

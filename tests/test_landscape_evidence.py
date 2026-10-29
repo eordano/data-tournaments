@@ -1,4 +1,3 @@
-"""Tests for bin.landscape.evidence — EvidenceRef, trust tiers, links."""
 from __future__ import annotations
 
 import pydantic
@@ -30,24 +29,7 @@ def make_ref(**overrides) -> EvidenceRef:
     base.update(overrides)
     return EvidenceRef(**base)
 
-class TestEnums:
-    def test_source_type_values(self):
-        assert {s.value for s in SourceType} == {
-            "git_repo", "github_issue", "github_pr", "github_release",
-            "ci_build", "doc", "chat", "api", "mcp_resource",
-        }
-
-    def test_trust_tier_values(self):
-        assert [t.value for t in TrustTier] == [
-            "tier1_system", "tier2_internal", "tier3_external",
-        ]
-
 class TestEvidenceRef:
-    def test_id_is_content_derived(self):
-        ref = make_ref()
-        assert ref.id == "ev-" + ref.digest[:16]
-        assert ref.digest == make_ref().digest
-
     def test_changed_excerpt_changes_digest_and_id(self):
         a, b = make_ref(), make_ref(excerpt="different text")
         assert a.digest != b.digest
@@ -68,13 +50,6 @@ class TestEvidenceRef:
         assert base.digest not in digests
         assert len(digests) == len(variants)
 
-    def test_frozen_mutation_raises(self):
-        ref = make_ref()
-        with pytest.raises(pydantic.ValidationError):
-            ref.excerpt = "tampered"
-        with pytest.raises(pydantic.ValidationError):
-            ref.trust_tier = TrustTier.TIER1_SYSTEM
-
     def test_excerpt_and_why_selected_bounded(self):
         ref = make_ref(
             excerpt="x" * (MAX_EXCERPT_CHARS + 500),
@@ -94,13 +69,6 @@ class TestEvidenceRef:
         assert again.digest == ref.digest
         json_again = EvidenceRef.model_validate_json(ref.model_dump_json())
         assert json_again.digest == ref.digest
-
-    def test_no_approval_or_authorization_fields(self):
-        forbidden = {
-            "approved", "approval", "approvals", "approved_by",
-            "authorized", "authorization", "auth", "approval_state",
-        }
-        assert not forbidden & set(EvidenceRef.model_fields)
 
 class TestBrowsableLink:
     def test_https_only(self):

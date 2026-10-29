@@ -1,6 +1,6 @@
 # microvm.nix Linux runner — self-hosted sandbox substrate (wave 5)
 
-Status: configuration complete, **hardware-gated** — building/running these
+Status: configuration complete, hardware-gated — building/running these
 guests requires a Linux host with KVM (`/dev/kvm`). The Mac stays the
 control plane per docs/research/sandbox-execution-options-2026.md §Recommendation.
 

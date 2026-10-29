@@ -1,14 +1,20 @@
 defmodule TournamentUi.Paths do
-  @moduledoc """
-  Central path resolver. Overridable via env vars; sensible defaults.
-
-  DATA_TOURNAMENTS_HOME — runtime state root (logs, uploads, slot files, configs).
-  DATA_TOURNAMENTS_BIN  — bin directory with harness scripts.
-  DATA_TOURNAMENTS_CONFIGS — config JSON directory (defaults to $REPO/configs).
-  TOURNAMENT_BROWSE_ROOTS — ':'-separated list of allowed browsable roots.
-  """
+  @moduledoc "Path resolver: DATA_TOURNAMENTS_HOME (state root), DATA_TOURNAMENTS_BIN (harness scripts), DATA_TOURNAMENTS_CONFIGS (config JSON, default $REPO/configs), TOURNAMENT_BROWSE_ROOTS (':'-separated browsable roots)."
 
   def home, do: System.get_env("DATA_TOURNAMENTS_HOME") || "/tmp/data-tournaments"
+
+  @doc "Checkout root every bin/ shell-out runs from: DATA_TOURNAMENTS_REPO, else this checkout."
+  def repo_root, do: System.get_env("DATA_TOURNAMENTS_REPO") || Path.expand("../../..", __DIR__)
+
+  def domain_builder_script,
+    do: System.get_env("DOMAIN_BUILDER_SCRIPT") || "bin/domain_builder_cli.py"
+
+  @doc "Run a whitespace-split command line plus `args` from `repo_root/0`; supports explicit `System.cmd/3` options such as a per-child identity environment."
+  def run(cmd_line, args, opts \\ []) do
+    [cmd | pre] = String.split(cmd_line, " ", trim: true)
+    defaults = [stderr_to_stdout: true, cd: repo_root()]
+    System.cmd(cmd, pre ++ args, Keyword.merge(defaults, opts))
+  end
 
   def bin,
     do:

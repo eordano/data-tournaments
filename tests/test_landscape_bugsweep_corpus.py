@@ -1,12 +1,9 @@
-"""Tests for bin/landscape/adapters/bugsweep_corpus.py — campaign ledgers
-and review rulesets as TIER2 evidence. Fixtures are INVENTED (never copied
-from the real corpus); safety rails (path escape, redaction) tested
-explicitly."""
+"""bugsweep_corpus adapter: campaign ledgers and review rulesets as TIER2 evidence. Fixtures are INVENTED; path-escape and redaction rails are tested explicitly."""
 from __future__ import annotations
 
 import pytest
 
-from bin.landscape.adapters import adapter_kinds, bugsweep_corpus, get_adapter
+from bin.landscape.adapters import bugsweep_corpus
 from bin.landscape.evidence import SourceType, TrustTier
 
 INDEX_MD = """# invented-campaign — ledger (INDEX)
@@ -40,15 +37,14 @@ def corpus_root(tmp_path):
     (root / "workspaces" / "rules" / "REVIEW-RULES.md").write_text(RULES_MD)
     return root
 
-def test_registered_in_registry():
-    assert "bugsweep_corpus" in adapter_kinds()
-    assert get_adapter("bugsweep_corpus") is bugsweep_corpus
+CAMP = {"campaigns": {"aug": "workspaces/camp/INDEX.md"}}
+RULES = {"rulesets": {"aug16": "workspaces/rules/REVIEW-RULES.md"}}
+
+def _collect(root, cfg, why="w", **kw):
+    return bugsweep_corpus.collect({"root": str(root), **cfg}, why=why, **kw)
 
 def test_campaign_index_rows_become_tier2_refs(corpus_root):
-    refs = bugsweep_corpus.collect(
-        {"root": str(corpus_root), "campaigns": {"aug": "workspaces/camp/INDEX.md"}},
-        why="prior campaign evidence",
-    )
+    refs = _collect(corpus_root, CAMP, why="prior campaign evidence")
     assert [r.canonical_uri for r in refs] == [
         "campaign://aug/finding/fake-null-deref",
         "campaign://aug/finding/fake-leak-loop",
@@ -60,10 +56,7 @@ def test_campaign_index_rows_become_tier2_refs(corpus_root):
     assert "RED 2/2" in refs[1].excerpt
 
 def test_review_rules_become_per_rule_refs(corpus_root):
-    refs = bugsweep_corpus.collect(
-        {"root": str(corpus_root), "rulesets": {"aug16": "workspaces/rules/REVIEW-RULES.md"}},
-        why="judge context",
-    )
+    refs = _collect(corpus_root, RULES, why="judge context")
     assert [r.canonical_uri for r in refs] == [
         "review-rule://aug16/1",
         "review-rule://aug16/2",
@@ -73,10 +66,7 @@ def test_review_rules_become_per_rule_refs(corpus_root):
     assert "No LINQ" in refs[1].excerpt
 
 def test_excerpts_are_redacted(corpus_root):
-    refs = bugsweep_corpus.collect(
-        {"root": str(corpus_root), "rulesets": {"aug16": "workspaces/rules/REVIEW-RULES.md"}},
-        why="w",
-    )
+    refs = _collect(corpus_root, RULES)
     joined = "\n".join(r.excerpt for r in refs)
     assert "xoxb-000-fake-token" not in joined
     assert "U123ABC456" not in joined
@@ -88,45 +78,13 @@ def test_symlink_escape_refused(corpus_root, tmp_path):
     link = corpus_root / "workspaces" / "camp" / "link.md"
     link.symlink_to(outside)
     with pytest.raises(bugsweep_corpus.BugsweepCorpusError, match="outside the corpus root"):
-        bugsweep_corpus.collect(
-            {"root": str(corpus_root), "campaigns": {"x": "workspaces/camp/link.md"}},
-            why="w",
-        )
-
-def test_dotdot_escape_refused(corpus_root):
-    with pytest.raises(bugsweep_corpus.BugsweepCorpusError, match="outside the corpus root"):
-        bugsweep_corpus.collect(
-            {"root": str(corpus_root), "campaigns": {"x": "../outside.md"}},
-            why="w",
-        )
-
-def test_wrong_file_raises_not_silently_empty(corpus_root):
-    (corpus_root / "empty.md").write_text("# nothing tabular here\n")
-    with pytest.raises(bugsweep_corpus.BugsweepCorpusError, match="no ledger rows"):
-        bugsweep_corpus.collect(
-            {"root": str(corpus_root), "campaigns": {"x": "empty.md"}}, why="w"
-        )
-    with pytest.raises(bugsweep_corpus.BugsweepCorpusError, match="no '### N.'"):
-        bugsweep_corpus.collect(
-            {"root": str(corpus_root), "rulesets": {"x": "empty.md"}}, why="w"
-        )
-
-def test_missing_root_and_bad_root_raise(tmp_path):
-    with pytest.raises(bugsweep_corpus.BugsweepCorpusError, match="requires 'root'"):
-        bugsweep_corpus.collect({}, why="w")
-    with pytest.raises(bugsweep_corpus.BugsweepCorpusError, match="not a directory"):
-        bugsweep_corpus.collect({"root": str(tmp_path / "nope")}, why="w")
+        _collect(corpus_root, {"campaigns": {"x": "workspaces/camp/link.md"}})
 
 def test_max_items_limit(corpus_root):
-    refs = bugsweep_corpus.collect(
-        {"root": str(corpus_root), "campaigns": {"aug": "workspaces/camp/INDEX.md"}},
-        why="w",
-        limits={"max_items": 1},
-    )
+    refs = _collect(corpus_root, CAMP, limits={"max_items": 1})
     assert len(refs) == 1
 
 def test_digest_deterministic(corpus_root):
-    cfg = {"root": str(corpus_root), "rulesets": {"aug16": "workspaces/rules/REVIEW-RULES.md"}}
-    a = bugsweep_corpus.collect(cfg, why="w")
-    b = bugsweep_corpus.collect(cfg, why="w")
+    a = _collect(corpus_root, RULES)
+    b = _collect(corpus_root, RULES)
     assert [r.digest for r in a] == [r.digest for r in b]

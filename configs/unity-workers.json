@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "name": "unity-explorer",
+  "repository": "https://github.com/decentraland/unity-explorer.git",
+  "agent_location": "supervisor",
+  "max_jobs_per_worker": 1,
+  "workers": [
+    {
+      "id": "windows-1",
+      "platform": "windows",
+      "transport": "windows-1",
+      "checkout": "C:\\ws\\unity-explorer",
+      "project": "Explorer",
+      "editors": "C:\\Program Files\\Unity\\Hub\\Editor",
+      "lock": "C:\\bugtest\\lane.lock",
+      "capabilities": [
+        "unity-compile",
+        "unity-editmode",
+        "windows-player",
+        "d3d11",
+        "vulkan"
+      ]
+    },
+    {
+      "id": "macos-1",
+      "platform": "macos",
+      "transport": "ssh_macos_worker",
+      "checkout": "/Users/user/rig/unity-explorer",
+      "project": "Explorer",
+      "editors": "/Applications/Unity/Hub/Editor",
+      "lock": "/Users/user/rig/state/lane.lock",
+      "capabilities": [
+        "unity-compile",
+        "unity-editmode",
+        "macos-player",
+        "metal"
+      ]
+    }
+  ],
+  "checkout_policy": "existing-clean-only",
+  "editor_version": "6000.5.9f1"
+}

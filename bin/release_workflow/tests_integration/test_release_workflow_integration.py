@@ -1,15 +1,4 @@
-"""End-to-end release-workflow tests against a REAL Temporal server, with
-workflow_run projection assertions (DATA_TOURNAMENTS_HOME → tmp dir).
-
-Covers:
-    * happy path approve → promoted, projection status "done",
-      stage_history contains every stage
-    * explicit rejection → rolled_back, sticky "rolled-back" projection status
-    * approval timeout → rolled_back
-    * projection idempotency: record_started retried does not duplicate rows
-    * real assemble path: catalog project seeded → snapshot digest in
-      the projection stage detail
-"""
+"""End-to-end tests against a REAL Temporal server with workflow_run projection assertions: approve -> promoted/"done" with every stage in stage_history; rejection -> rolled_back, sticky "rolled-back"; approval timeout -> rolled_back; record_started retry idempotency; real assemble path with snapshot digest in stage detail."""
 
 from __future__ import annotations
 
@@ -24,6 +13,7 @@ from temporalio.worker import Worker
 from bin import workflow_runs
 from bin.release_workflow import activities as acts
 from bin.release_workflow.models import (
+    SIMULATION_MODE,
     ApprovalDecision,
     ReleaseRequest,
     workflow_id_for,
@@ -34,16 +24,16 @@ from bin.release_workflow.workflow import UnityReleaseWorkflow
 REPO = "decentraland/unity-explorer"
 
 def _req(commit: str, env, project: str = "") -> ReleaseRequest:
-    """24h approval / 30m monitor timers when time-skipping is available;
-    seconds-scale real timers when falling back to a live dev server."""
+    """24h approval / 30m monitor timers under time-skipping; seconds-scale real timers on a live dev server."""
     ts = env.supports_time_skipping
     return ReleaseRequest(
-        repo=REPO,
-        commit=commit,
+        repo_key=REPO,
+        commit_sha=commit,
         project=project,
         requested_by="pytest",
         approval_timeout_seconds=24 * 3600 if ts else 3.0,
         monitor_window_seconds=30 * 60 if ts else 1.0,
+        release_mode=SIMULATION_MODE,
     )
 
 def _commit() -> str:
@@ -54,7 +44,7 @@ def _projection(wf_id: str) -> dict:
     assert len(rows) == 1, f"expected exactly one projection row, got {len(rows)}"
     return rows[0]
 
-async def test_happy_path_approved_promotes_and_projects(env, data_home):
+async def test_explicit_simulation_projects_only_simulated(env, data_home):
     commit = _commit()
     task_queue = f"tq-{commit}"
     wf_id = workflow_id_for(REPO, commit)
@@ -76,7 +66,7 @@ async def test_happy_path_approved_promotes_and_projects(env, data_home):
         )
         result = await handle.result()
 
-    assert result.status == "promoted"
+    assert result.status == "simulated"
     stage_names = [s.stage for s in result.stages]
     assert stage_names == [
         "assemble_context",
@@ -87,24 +77,26 @@ async def test_happy_path_approved_promotes_and_projects(env, data_home):
         "build",
         "canary",
         "monitor_window",
-        "promote",
+        "deploy",
     ]
-    assert all(s.status == "ok" for s in result.stages)
+    assert all(s.status == "ok" for s in result.stages[:-1])
+    assert result.stages[-1].status == "simulated"
     assert result.approval is not None and result.approval.approver == "alice"
 
     run = _projection(wf_id)
-    assert run["status"] == "done"
+    assert run["status"] == "simulated"
     assert run["finished_at"] is not None
-    assert run["detail"]["repo"] == REPO
-    assert run["detail"]["commit"] == commit
-    assert run["detail"]["result"] == "promoted"
+    assert run["detail"]["repo_key"] == REPO
+    assert run["detail"]["commit_sha"] == commit
+    assert run["detail"]["result"] == "simulated"
     history_stages = [e["stage"] for e in run["stage_history"]]
     assert history_stages == stage_names
-    assert all(e["status"] == "ok" for e in run["stage_history"])
+    assert all(e["status"] == "ok" for e in run["stage_history"][:-1])
+    assert run["stage_history"][-1]["status"] == "simulated"
     assemble_entry = run["stage_history"][0]
     assert "canned" in assemble_entry["detail"]["note"]
 
-async def test_rejection_rolls_back_with_sticky_projection(env, data_home):
+async def test_rejection_fails_when_no_rollback_adapter_exists(env, data_home):
     commit = _commit()
     task_queue = f"tq-{commit}"
     wf_id = workflow_id_for(REPO, commit)
@@ -126,12 +118,12 @@ async def test_rejection_rolls_back_with_sticky_projection(env, data_home):
         )
         result = await handle.result()
 
-    assert result.status == "rolled_back"
+    assert result.status == "failed"
     assert "rejected by bob" in result.reason
     assert result.stages[-1].stage == "rollback"
 
     run = _projection(wf_id)
-    assert run["status"] == "rolled-back"
+    assert run["status"] == "failed"
     assert run["detail"]["reason"].startswith("rejected by bob")
     history_stages = [e["stage"] for e in run["stage_history"]]
     assert history_stages[-1] == "rollback"
@@ -140,9 +132,9 @@ async def test_rejection_rolls_back_with_sticky_projection(env, data_home):
     ]
 
     workflow_runs.set_status(run["id"], "running")
-    assert workflow_runs.get(run["id"])["status"] == "rolled-back"
+    assert workflow_runs.get(run["id"])["status"] == "failed"
 
-async def test_approval_timeout_rolls_back(env, data_home):
+async def test_approval_timeout_fails_when_no_rollback_adapter_exists(env, data_home):
     """No signal ever arrives: the durable approval timer fires."""
     commit = _commit()
     task_queue = f"tq-{commit}"
@@ -161,37 +153,38 @@ async def test_approval_timeout_rolls_back(env, data_home):
         )
         result = await handle.result()
 
-    assert result.status == "rolled_back"
+    assert result.status == "failed"
     assert "timed out" in result.reason
     assert "build" not in [s.stage for s in result.stages]
 
     run = _projection(wf_id)
-    assert run["status"] == "rolled-back"
+    assert run["status"] == "failed"
     assert "timed out" in run["detail"]["reason"]
 
 async def test_record_started_retry_is_idempotent(data_home):
-    """A retried record_started activity must not mint duplicate projection
-    rows: workflow_runs.start() is idempotent per (workflow_id, run_id)."""
+    """A retried record_started must not mint duplicate projection rows."""
     aenv = ActivityEnvironment()
     aenv.info = dataclasses.replace(
         aenv.info,
-        workflow_id="release:acme/idem:cafebabe",
+        workflow_id="release:acme/idem:" + "c" * 40,
         workflow_run_id="run-idem-1",
     )
-    req = ReleaseRequest(repo="acme/idem", commit="cafebabe")
+    req = ReleaseRequest(
+        repo_key="acme/idem", commit_sha="c" * 40, release_mode=SIMULATION_MODE
+    )
 
     id_first = await aenv.run(acts.record_started, req)
     id_retry = await aenv.run(acts.record_started, req)
 
     assert id_first == id_retry
-    rows = workflow_runs.get_by_workflow_id("release:acme/idem:cafebabe")
+    rows = workflow_runs.get_by_workflow_id("release:acme/idem:" + "c" * 40)
     assert len(rows) == 1
     assert rows[0]["temporal_run_id"] == "run-idem-1"
 
     aenv.info = dataclasses.replace(aenv.info, workflow_run_id="run-idem-2")
     id_new_run = await aenv.run(acts.record_started, req)
     assert id_new_run != id_first
-    assert len(workflow_runs.get_by_workflow_id("release:acme/idem:cafebabe")) == 2
+    assert len(workflow_runs.get_by_workflow_id("release:acme/idem:" + "c" * 40)) == 2
 
 def _git_env(home: Path) -> dict:
     return {
@@ -202,7 +195,7 @@ def _git_env(home: Path) -> dict:
     }
 
 def _make_repo(root: Path) -> str:
-    """Init a repo with one committed file; returns the HEAD sha."""
+    """Repo with one committed file; returns the HEAD sha."""
 
     def git(*args):
         subprocess.run(
@@ -226,9 +219,7 @@ def _make_repo(root: Path) -> str:
     ).stdout.strip()
 
 async def test_assemble_context_uses_real_catalog_project(env, data_home, tmp_path):
-    """When the catalog has the project, assemble_context runs the REAL
-    bin.assemble_pack.assemble() and the projection carries the snapshot
-    digest; no canned data involved."""
+    """Catalog knows the project -> real bin.assemble_pack.assemble(), snapshot digest in the projection."""
     from bin import catalog
 
     repo_root = tmp_path / "repo"
@@ -265,9 +256,9 @@ async def test_assemble_context_uses_real_catalog_project(env, data_home, tmp_pa
         )
         result = await handle.result()
 
-    assert result.status == "promoted"
+    assert result.status == "simulated"
     run = _projection(wf_id)
-    assert run["status"] == "done"
+    assert run["status"] == "simulated"
     entry = run["stage_history"][0]
     assert entry["stage"] == "assemble_context"
     assert entry["detail"]["note"] == "assembled from catalog project 'unity-proj'"

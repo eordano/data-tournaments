@@ -1,5 +1,7 @@
 # Showcase: The Human Review Bar, automated end-to-end (BASELINE RUN)
 
+> Screenshots (`shots/`) were removed from the repository on 2026-09-06 to keep it small; the `shots/NN` references below name captures kept outside git.
+
 Source artifact: (private)
 (local copy: corpus/bugsweeps-2026-08/workspaces/review-rules-aug16/review-bar-report.html —
 the August 16 review-comment mining report that defined the manual bugsweep
@@ -27,19 +29,19 @@ Environment
 
 ## Step map: Human Review Bar -> platform automation (as run)
 
-| # | Review-bar step (manual, Aug 2026)      | Platform automation                          | Status | Evidence |
-|---|------------------------------------------|----------------------------------------------|--------|----------|
-| 1 | Collect code/Sentry/feedback signals     | sentry_csv/slack_csv/github_autoclosed adapters | REAL LOCAL (FIXTURE inputs) | artifacts/campaign-ledger.json, shots/01,02 |
-| 2 | Dedup vs open PRs / prior campaigns      | campaign_intake dedup gate                   | REAL LOCAL (but see L1)     | 2 findings stopped at gate |
-| 3 | Candidate dossiers w/ evidence           | findings + finding_evidence (6 refs)         | REAL LOCAL | shots/03 |
-| 4 | CONFIRM/REFUTE review lenses             | review_lens_verdict, append-only             | REAL LOCAL | CONFIRM ×2 + REFUTE→repaired |
-| 5 | One repair cycle after REFUTE            | repair_of chain (single cycle enforced)      | REAL LOCAL | ledger "REFUTE→repaired" |
-| 6 | RED/GREEN validation w/ intended counts  | validation_ledger                            | REAL LOCAL (declared counts; no sandbox execution) | RED 3/3 GREEN 5/5 + 2 guards |
-| 7 | Implementation proposals                 | WorkOrder generation, cited_evidence stamped | REAL LOCAL | 2 WorkOrders @51ea689, 3.2–4.0KB, P0/P2 |
-| 8 | Developer review bar (human judgement)   | /judge + /candidates/:id/:side permalink     | REAL HUMAN (browser) | shots/05–08,11; rating b7de4cd6… |
-| 9 | Learn rules from developer opinions      | proposal→evaluate→audited promote→immutable rule | REAL LOCAL; fail-closed DENIED proven first | artifacts/review-rule-v1.json; audit #1 |
-| 10| Ship decision                            | Temporal release wf + audited approval + manifest | REAL TEMPORAL; promote labeled DRY-RUN | shots/09,09b,10; artifacts/audit-trail.json, release-manifest.json (sha256 b1660ed3…) |
-| 11| PR / Unity Cloud Build / canary          | shipping.py contracts                        | CREDENTIAL-GATED (by design) | — |
+| # | Review-bar step (manual, Aug 2026) | Platform automation | Status | Evidence |
+|---|---|---|---|---|
+| 1 | Collect code/Sentry/feedback signals | sentry_csv/slack_csv/github_autoclosed adapters | REAL LOCAL (FIXTURE inputs) | artifacts/campaign-ledger.json, shots/01,02 |
+| 2 | Dedup vs open PRs / prior campaigns | campaign_intake dedup gate | REAL LOCAL (but see L1) | 2 findings stopped at gate |
+| 3 | Candidate dossiers w/ evidence | findings + finding_evidence (6 refs) | REAL LOCAL | shots/03 |
+| 4 | CONFIRM/REFUTE review lenses | review_lens_verdict, append-only | REAL LOCAL | CONFIRM ×2 + REFUTE→repaired |
+| 5 | One repair cycle after REFUTE | repair_of chain (single cycle enforced) | REAL LOCAL | ledger "REFUTE→repaired" |
+| 6 | RED/GREEN validation w/ intended counts | validation_ledger | REAL LOCAL (declared counts; no sandbox execution) | RED 3/3 GREEN 5/5 + 2 guards |
+| 7 | Implementation proposals | WorkOrder generation, cited_evidence stamped | REAL LOCAL | 2 WorkOrders @51ea689, 3.2–4.0KB, P0/P2 |
+| 8 | Developer review bar (human judgement) | /judge + /candidates/:id/:side permalink | REAL HUMAN (browser) | shots/05–08,11; rating b7de4cd6… |
+| 9 | Learn rules from developer opinions | proposal→evaluate→audited promote→immutable rule | REAL LOCAL; fail-closed DENIED proven first | artifacts/review-rule-v1.json; audit #1 |
+| 10 | Ship decision | Temporal release wf + audited approval + manifest | REAL TEMPORAL; promote labeled DRY-RUN | shots/09,09b,10; artifacts/audit-trail.json, release-manifest.json (sha256 b1660ed3…) |
+| 11 | PR / Unity Cloud Build / canary | shipping.py contracts | CREDENTIAL-GATED (by design) | — |
 
 ## Run ledger
 

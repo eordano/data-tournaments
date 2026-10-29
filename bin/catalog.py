@@ -1,109 +1,57 @@
 #!/usr/bin/env python3
-"""Project-landscape catalog over the fabric SQLite DB (ADR 0001 steps 2–3).
+"""Project-landscape catalog over the fabric SQLite DB (ADR 0001 steps 2-3).
 
-Two families of rows, both living in $DATA_TOURNAMENTS_HOME/judgements.db
-(schema: bin/judgement_schema.sql, applied by ``judgement.init_db`` or the
-``init()`` here — both idempotent):
+All rows live in $DATA_TOURNAMENTS_HOME/judgements.db (schema bin/judgement_schema.sql,
+applied by ``judgement.init_db`` or ``init()``). Mutable catalog: project, component,
+source, capability, skill, environment, policy (+ joins); 'project' is distinct from
+bin/domains.py 'domain'. Immutable digest-keyed artifacts: evidence_ref,
+landscape_snapshot, snapshot_evidence, context_pack, workflow_spec (BEFORE UPDATE
+triggers abort); digests come from bin.landscape canonical.py, never here.
 
-* Mutable catalog — project, component, source, capability, skill,
-  environment, policy (+ join tables). Plain CRUD mirroring bin/domains.py.
-  NOTE: 'project' (landscape entity) is distinct from 'domain' (evaluation
-  lens/corpus in bin/domains.py) — different concepts, different tables.
+ADR 0002 placement: canonical bodies <= 64 KiB inline, larger to
+``$DATA_TOURNAMENTS_HOME/cas/sha256/<first-2-hex>/<hex>`` with a NULL column; the CAS
+file is written before the row (orphan file harmless, row without file a hard error).
 
-* Immutable, digest-keyed artifacts — evidence_ref, landscape_snapshot,
-  snapshot_evidence, context_pack, workflow_spec. Insert-only (BEFORE UPDATE
-  triggers RAISE(ABORT) in the schema). Digests are computed by the
-  bin.landscape contracts (canonical.py), NEVER here: insert functions accept
-  an already-digested bin.landscape model instance or its canonical dict.
-
-Payload placement (ADR 0002): canonical bodies ≤ 64 KiB are stored inline in
-the row; larger bodies go to the filesystem CAS at
-``$DATA_TOURNAMENTS_HOME/cas/sha256/<first-2-hex>/<hex>`` and the row column
-is NULL. Write ordering is CAS-file-first-then-row (an orphan CAS file is
-harmless garbage; a row without its CAS file is a hard error readers raise).
-
-CLI is a debug aid mirroring the module functions:
-  catalog.py init
-  catalog.py create-project --name N [--description D]
-  catalog.py get-project --name N
-  catalog.py list-projects [--status S]
-  catalog.py archive-project --name N
-  (same verbs for component/source/capability/skill/environment/policy)
+CLI: catalog.py init | create-project --name N [--description D] | get-project --name N
+| list-projects [--status S] | archive-project --name N (same verbs per entity).
 """
 from __future__ import annotations
 
-import argparse
 import json
 import os
 import sqlite3
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Optional, Union
+from typing import Any
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from bin.landscape.canonical import canonical_json, content_digest  # noqa: E402
+from bin import dbutil
+from bin.cliutil import subcommands
+from bin.landscape.canonical import canonical_json, content_digest
 
 INLINE_MAX_BYTES = 64 * 1024
 
 SCHEMA_PATH = Path(__file__).parent / "judgement_schema.sql"
 
-def _data_home() -> Path:
-    return Path(os.environ.get("DATA_TOURNAMENTS_HOME", "/tmp/data-tournaments"))
-
-def _db_path() -> Path:
-    return _data_home() / "judgements.db"
-
-class _ClosingConnection(sqlite3.Connection):
-    """sqlite3.Connection whose ``with`` block also CLOSES on exit.
-
-    Stock sqlite3 ``with conn:`` only commits/rolls back — it never closes.
-    This module has 40+ ``with _connect() as conn:`` call sites; leaking a
-    descriptor per call exhausts the process fd limit mid-test-suite and
-    surfaces as order-dependent 'unable to open database file' errors.
-    Direct callers (tests, REPL) still get a normal connection object with
-    ``.execute()``/``.close()``.
-    """
-
-    def __exit__(self, exc_type, exc, tb):
-        try:
-            return super().__exit__(exc_type, exc, tb)
-        finally:
-            self.close()
-
-def _connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(str(_db_path()), factory=_ClosingConnection)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA busy_timeout = 5000")
-    return conn
-
 def init() -> None:
-    """Apply the shared schema file. Idempotent (all DDL is IF NOT EXISTS).
-
-    ``judgement.init_db()`` runs the same executescript; this entry point
-    exists so catalog-only callers/tests don't need the Langfuse-touching
-    rubric seeding that init_db performs.
-    """
-    _data_home().mkdir(parents=True, exist_ok=True)
+    """Apply the schema file; idempotent. Unlike ``judgement.init_db()`` it skips the
+    Langfuse rubric seeding."""
+    dbutil.data_home().mkdir(parents=True, exist_ok=True)
     schema_sql = SCHEMA_PATH.read_text(encoding="utf-8")
-    with _connect() as conn:
+    with dbutil.connect() as conn:
         conn.executescript(schema_sql)
 
 def cas_path(digest: str) -> Path:
     """$DATA_TOURNAMENTS_HOME/cas/sha256/<first-2-hex>/<hex> for a hex digest."""
     hexd = digest.split(":", 1)[1] if digest.startswith("sha256:") else digest
-    return _data_home() / "cas" / "sha256" / hexd[:2] / hexd
+    return dbutil.data_home() / "cas" / "sha256" / hexd[:2] / hexd
 
-def cas_write(digest: str, body: Union[str, bytes]) -> Path:
-    """Write ``body`` to the CAS: temp file + atomic rename, then chmod 0444.
-
-    Re-writing an existing digest is a no-op (content-addressed: same digest
-    ⇒ same bytes by definition).
-    """
+def cas_write(digest: str, body: str | bytes) -> Path:
+    """temp file + atomic rename + chmod 0444; an existing digest is a no-op."""
     data = body.encode("utf-8") if isinstance(body, str) else body
     path = cas_path(digest)
     if path.exists():
@@ -124,8 +72,7 @@ def cas_write(digest: str, body: Union[str, bytes]) -> Path:
     return path
 
 def cas_read(digest: str) -> str:
-    """Read a CAS body back as text. Missing file is a hard error (ADR 0002:
-    a row pointing at an absent CAS file means the store is corrupt)."""
+    """Missing file is a hard error (ADR 0002: the store is corrupt)."""
     path = cas_path(digest)
     if not path.exists():
         raise FileNotFoundError(
@@ -134,102 +81,81 @@ def cas_read(digest: str) -> str:
         )
     return path.read_text(encoding="utf-8")
 
-def _place_body(digest: str, canonical_body: str) -> Optional[str]:
-    """ADR 0002 placement: return the inline column value (or None → CAS).
-
-    Write ordering: the CAS file is durably in place BEFORE the caller
-    inserts the row.
-    """
-    if len(canonical_body.encode("utf-8")) <= INLINE_MAX_BYTES:
-        return canonical_body
-    cas_write(digest, canonical_body)
-    return None
-
-def _row_to_dict(row: sqlite3.Row, json_fields: tuple[str, ...] = ()) -> dict:
-    d = dict(row)
-    for f in json_fields:
-        if d.get(f) is not None:
-            d[f] = json.loads(d[f])
-    return d
-
-def create_project(*, name: str, description: str = "", metadata: Optional[dict] = None) -> int:
-    with _connect() as conn:
-        existing = conn.execute("SELECT id FROM project WHERE name=?", (name,)).fetchone()
-        if existing is not None:
-            raise ValueError(f"project {name!r} already exists")
-        cur = conn.execute(
-            "INSERT INTO project(name, description, metadata) VALUES (?, ?, ?)",
-            (name, description, json.dumps(metadata or {})),
-        )
+def _insert(sql: str, params: tuple, duplicate: str) -> int:
+    with dbutil.connect() as conn:
+        try:
+            cur = conn.execute(sql, params)
+        except sqlite3.IntegrityError:
+            raise ValueError(duplicate)
         conn.commit()
         return cur.lastrowid
+
+def _one(sql: str, params: tuple, missing: str, json_fields: tuple[str, ...] = ()) -> dict:
+    with dbutil.connect() as conn:
+        row = conn.execute(sql, params).fetchone()
+        if row is None:
+            raise LookupError(missing)
+        return dbutil.row_to_dict(row, json_fields)
+
+def _all(sql: str, params: tuple, json_fields: tuple[str, ...] = ()) -> list[dict]:
+    with dbutil.connect() as conn:
+        return [dbutil.row_to_dict(r, json_fields) for r in conn.execute(sql, params).fetchall()]
+
+def _exec(sql: str, params: tuple) -> None:
+    with dbutil.connect() as conn:
+        conn.execute(sql, params)
+        conn.commit()
+
+def create_project(*, name: str, description: str = "", metadata: dict | None = None) -> int:
+    return _insert(
+        "INSERT INTO project(name, description, metadata) VALUES (?, ?, ?)",
+        (name, description, json.dumps(metadata or {})),
+        f"project {name!r} already exists",
+    )
 
 def get_project(name: str) -> dict:
-    with _connect() as conn:
-        row = conn.execute("SELECT * FROM project WHERE name=?", (name,)).fetchone()
-        if row is None:
-            raise LookupError(f"no project named {name!r}")
-        return _row_to_dict(row, ("metadata",))
+    return _one(
+        "SELECT * FROM project WHERE name=?", (name,), f"no project named {name!r}", ("metadata",)
+    )
 
 def list_projects(status: str = "active") -> list[dict]:
-    with _connect() as conn:
-        rows = conn.execute(
-            "SELECT * FROM project WHERE status=? ORDER BY name", (status,)
-        ).fetchall()
-        return [_row_to_dict(r, ("metadata",)) for r in rows]
+    return _all("SELECT * FROM project WHERE status=? ORDER BY name", (status,), ("metadata",))
 
 def archive_project(name: str) -> None:
-    with _connect() as conn:
-        conn.execute(
-            "UPDATE project SET status='archived', updated_at=datetime('now') WHERE name=?",
-            (name,),
-        )
-        conn.commit()
+    _exec(
+        "UPDATE project SET status='archived', updated_at=datetime('now') WHERE name=?", (name,)
+    )
 
 def create_component(
-    *, project: str, name: str, kind: str, metadata: Optional[dict] = None
+    *, project: str, name: str, kind: str, metadata: dict | None = None
 ) -> int:
-    pid = get_project(project)["id"]
-    with _connect() as conn:
-        try:
-            cur = conn.execute(
-                "INSERT INTO component(project_id, name, kind, metadata) "
-                "VALUES (?, ?, ?, ?)",
-                (pid, name, kind, json.dumps(metadata or {})),
-            )
-        except sqlite3.IntegrityError:
-            raise ValueError(f"component {name!r} already exists in project {project!r}")
-        conn.commit()
-        return cur.lastrowid
+    return _insert(
+        "INSERT INTO component(project_id, name, kind, metadata) VALUES (?, ?, ?, ?)",
+        (get_project(project)["id"], name, kind, json.dumps(metadata or {})),
+        f"component {name!r} already exists in project {project!r}",
+    )
 
 def get_component(project: str, name: str) -> dict:
-    pid = get_project(project)["id"]
-    with _connect() as conn:
-        row = conn.execute(
-            "SELECT * FROM component WHERE project_id=? AND name=?", (pid, name)
-        ).fetchone()
-        if row is None:
-            raise LookupError(f"no component {name!r} in project {project!r}")
-        return _row_to_dict(row, ("metadata",))
+    return _one(
+        "SELECT * FROM component WHERE project_id=? AND name=?",
+        (get_project(project)["id"], name),
+        f"no component {name!r} in project {project!r}",
+        ("metadata",),
+    )
 
 def list_components(project: str, status: str = "active") -> list[dict]:
-    pid = get_project(project)["id"]
-    with _connect() as conn:
-        rows = conn.execute(
-            "SELECT * FROM component WHERE project_id=? AND status=? ORDER BY name",
-            (pid, status),
-        ).fetchall()
-        return [_row_to_dict(r, ("metadata",)) for r in rows]
+    return _all(
+        "SELECT * FROM component WHERE project_id=? AND status=? ORDER BY name",
+        (get_project(project)["id"], status),
+        ("metadata",),
+    )
 
 def archive_component(project: str, name: str) -> None:
-    pid = get_project(project)["id"]
-    with _connect() as conn:
-        conn.execute(
-            "UPDATE component SET status='archived', updated_at=datetime('now') "
-            "WHERE project_id=? AND name=?",
-            (pid, name),
-        )
-        conn.commit()
+    _exec(
+        "UPDATE component SET status='archived', updated_at=datetime('now') "
+        "WHERE project_id=? AND name=?",
+        (get_project(project)["id"], name),
+    )
 
 def create_source(
     *,
@@ -238,332 +164,219 @@ def create_source(
     kind: str,
     locator: str,
     trust_tier: int = 3,
-    config: Optional[dict] = None,
+    config: dict | None = None,
 ) -> int:
     if trust_tier not in (1, 2, 3):
         raise ValueError(f"trust_tier must be 1..3, got {trust_tier!r}")
-    pid = get_project(project)["id"]
-    with _connect() as conn:
-        try:
-            cur = conn.execute(
-                "INSERT INTO source(project_id, name, kind, locator, trust_tier, config) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (pid, name, kind, locator, trust_tier, json.dumps(config or {})),
-            )
-        except sqlite3.IntegrityError:
-            raise ValueError(f"source {name!r} already exists in project {project!r}")
-        conn.commit()
-        return cur.lastrowid
+    return _insert(
+        "INSERT INTO source(project_id, name, kind, locator, trust_tier, config) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (get_project(project)["id"], name, kind, locator, trust_tier, json.dumps(config or {})),
+        f"source {name!r} already exists in project {project!r}",
+    )
 
 def get_source(project: str, name: str) -> dict:
-    pid = get_project(project)["id"]
-    with _connect() as conn:
-        row = conn.execute(
-            "SELECT * FROM source WHERE project_id=? AND name=?", (pid, name)
-        ).fetchone()
-        if row is None:
-            raise LookupError(f"no source {name!r} in project {project!r}")
-        return _row_to_dict(row, ("config",))
+    return _one(
+        "SELECT * FROM source WHERE project_id=? AND name=?",
+        (get_project(project)["id"], name),
+        f"no source {name!r} in project {project!r}",
+        ("config",),
+    )
 
 def list_sources(project: str, status: str = "active") -> list[dict]:
-    pid = get_project(project)["id"]
-    with _connect() as conn:
-        rows = conn.execute(
-            "SELECT * FROM source WHERE project_id=? AND status=? ORDER BY name",
-            (pid, status),
-        ).fetchall()
-        return [_row_to_dict(r, ("config",)) for r in rows]
+    return _all(
+        "SELECT * FROM source WHERE project_id=? AND status=? ORDER BY name",
+        (get_project(project)["id"], status),
+        ("config",),
+    )
 
 def archive_source(project: str, name: str) -> None:
-    pid = get_project(project)["id"]
-    with _connect() as conn:
-        conn.execute(
-            "UPDATE source SET status='archived', updated_at=datetime('now') "
-            "WHERE project_id=? AND name=?",
-            (pid, name),
-        )
-        conn.commit()
+    _exec(
+        "UPDATE source SET status='archived', updated_at=datetime('now') "
+        "WHERE project_id=? AND name=?",
+        (get_project(project)["id"], name),
+    )
 
 def create_capability(*, name: str, description: str = "") -> int:
-    with _connect() as conn:
-        try:
-            cur = conn.execute(
-                "INSERT INTO capability(name, description) VALUES (?, ?)",
-                (name, description),
-            )
-        except sqlite3.IntegrityError:
-            raise ValueError(f"capability {name!r} already exists")
-        conn.commit()
-        return cur.lastrowid
+    return _insert(
+        "INSERT INTO capability(name, description) VALUES (?, ?)",
+        (name, description),
+        f"capability {name!r} already exists",
+    )
 
 def get_capability(name: str) -> dict:
-    with _connect() as conn:
-        row = conn.execute("SELECT * FROM capability WHERE name=?", (name,)).fetchone()
-        if row is None:
-            raise LookupError(f"no capability named {name!r}")
-        return _row_to_dict(row)
+    return _one("SELECT * FROM capability WHERE name=?", (name,), f"no capability named {name!r}")
 
 def list_capabilities(status: str = "active") -> list[dict]:
-    with _connect() as conn:
-        rows = conn.execute(
-            "SELECT * FROM capability WHERE status=? ORDER BY name", (status,)
-        ).fetchall()
-        return [_row_to_dict(r) for r in rows]
+    return _all("SELECT * FROM capability WHERE status=? ORDER BY name", (status,))
 
 def archive_capability(name: str) -> None:
-    with _connect() as conn:
-        conn.execute("UPDATE capability SET status='archived' WHERE name=?", (name,))
-        conn.commit()
+    _exec("UPDATE capability SET status='archived' WHERE name=?", (name,))
 
 def create_skill(
     *,
     name: str,
     version: int,
     locator: str,
-    digest: Optional[str] = None,
-    metadata: Optional[dict] = None,
+    digest: str | None = None,
+    metadata: dict | None = None,
 ) -> int:
-    with _connect() as conn:
-        try:
-            cur = conn.execute(
-                "INSERT INTO skill(name, version, locator, digest, metadata) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (name, version, locator, digest, json.dumps(metadata or {})),
-            )
-        except sqlite3.IntegrityError:
-            raise ValueError(f"skill {name!r} v{version} already exists")
-        conn.commit()
-        return cur.lastrowid
+    return _insert(
+        "INSERT INTO skill(name, version, locator, digest, metadata) VALUES (?, ?, ?, ?, ?)",
+        (name, version, locator, digest, json.dumps(metadata or {})),
+        f"skill {name!r} v{version} already exists",
+    )
 
-def get_skill(name: str, version: Optional[int] = None) -> dict:
+def get_skill(name: str, version: int | None = None) -> dict:
     """Fetch a skill by name (latest version when version is None)."""
-    with _connect() as conn:
-        if version is None:
-            row = conn.execute(
-                "SELECT * FROM skill WHERE name=? ORDER BY version DESC LIMIT 1",
-                (name,),
-            ).fetchone()
-        else:
-            row = conn.execute(
-                "SELECT * FROM skill WHERE name=? AND version=?", (name, version)
-            ).fetchone()
-        if row is None:
-            raise LookupError(f"no skill {name!r} v{version}")
-        return _row_to_dict(row, ("metadata",))
+    if version is None:
+        sql, params = "SELECT * FROM skill WHERE name=? ORDER BY version DESC LIMIT 1", (name,)
+    else:
+        sql, params = "SELECT * FROM skill WHERE name=? AND version=?", (name, version)
+    return _one(sql, params, f"no skill {name!r} v{version}", ("metadata",))
 
 def list_skills(status: str = "active") -> list[dict]:
-    with _connect() as conn:
-        rows = conn.execute(
-            "SELECT * FROM skill WHERE status=? ORDER BY name, version", (status,)
-        ).fetchall()
-        return [_row_to_dict(r, ("metadata",)) for r in rows]
+    return _all(
+        "SELECT * FROM skill WHERE status=? ORDER BY name, version", (status,), ("metadata",)
+    )
 
 def archive_skill(name: str, version: int) -> None:
-    with _connect() as conn:
-        conn.execute(
-            "UPDATE skill SET status='archived' WHERE name=? AND version=?",
-            (name, version),
-        )
-        conn.commit()
+    _exec("UPDATE skill SET status='archived' WHERE name=? AND version=?", (name, version))
 
-def create_environment(*, name: str, kind: str, config: Optional[dict] = None) -> int:
-    with _connect() as conn:
-        try:
-            cur = conn.execute(
-                "INSERT INTO environment(name, kind, config) VALUES (?, ?, ?)",
-                (name, kind, json.dumps(config or {})),
-            )
-        except sqlite3.IntegrityError:
-            raise ValueError(f"environment {name!r} already exists")
-        conn.commit()
-        return cur.lastrowid
+def create_environment(*, name: str, kind: str, config: dict | None = None) -> int:
+    return _insert(
+        "INSERT INTO environment(name, kind, config) VALUES (?, ?, ?)",
+        (name, kind, json.dumps(config or {})),
+        f"environment {name!r} already exists",
+    )
 
 def get_environment(name: str) -> dict:
-    with _connect() as conn:
-        row = conn.execute("SELECT * FROM environment WHERE name=?", (name,)).fetchone()
-        if row is None:
-            raise LookupError(f"no environment named {name!r}")
-        return _row_to_dict(row, ("config",))
+    return _one(
+        "SELECT * FROM environment WHERE name=?",
+        (name,),
+        f"no environment named {name!r}",
+        ("config",),
+    )
 
 def list_environments(status: str = "active") -> list[dict]:
-    with _connect() as conn:
-        rows = conn.execute(
-            "SELECT * FROM environment WHERE status=? ORDER BY name", (status,)
-        ).fetchall()
-        return [_row_to_dict(r, ("config",)) for r in rows]
+    return _all("SELECT * FROM environment WHERE status=? ORDER BY name", (status,), ("config",))
 
 def archive_environment(name: str) -> None:
-    with _connect() as conn:
-        conn.execute("UPDATE environment SET status='archived' WHERE name=?", (name,))
-        conn.commit()
+    _exec("UPDATE environment SET status='archived' WHERE name=?", (name,))
 
 def create_policy(*, name: str, kind: str, rule: dict) -> int:
-    with _connect() as conn:
-        try:
-            cur = conn.execute(
-                "INSERT INTO policy(name, kind, rule) VALUES (?, ?, ?)",
-                (name, kind, json.dumps(rule)),
-            )
-        except sqlite3.IntegrityError:
-            raise ValueError(f"policy {name!r} already exists")
-        conn.commit()
-        return cur.lastrowid
+    return _insert(
+        "INSERT INTO policy(name, kind, rule) VALUES (?, ?, ?)",
+        (name, kind, json.dumps(rule)),
+        f"policy {name!r} already exists",
+    )
 
 def get_policy(name: str) -> dict:
-    with _connect() as conn:
-        row = conn.execute("SELECT * FROM policy WHERE name=?", (name,)).fetchone()
-        if row is None:
-            raise LookupError(f"no policy named {name!r}")
-        return _row_to_dict(row, ("rule",))
+    return _one(
+        "SELECT * FROM policy WHERE name=?", (name,), f"no policy named {name!r}", ("rule",)
+    )
 
 def list_policies(status: str = "active") -> list[dict]:
-    with _connect() as conn:
-        rows = conn.execute(
-            "SELECT * FROM policy WHERE status=? ORDER BY name", (status,)
-        ).fetchall()
-        return [_row_to_dict(r, ("rule",)) for r in rows]
+    return _all("SELECT * FROM policy WHERE status=? ORDER BY name", (status,), ("rule",))
 
 def archive_policy(name: str) -> None:
-    with _connect() as conn:
-        conn.execute("UPDATE policy SET status='archived' WHERE name=?", (name,))
-        conn.commit()
-
-def link_component_capability(component_id: int, capability_id: int) -> None:
-    with _connect() as conn:
-        conn.execute(
-            "INSERT OR IGNORE INTO component_capability(component_id, capability_id) "
-            "VALUES (?, ?)",
-            (component_id, capability_id),
-        )
-        conn.commit()
-
-def link_project_skill(project_id: int, skill_id: int) -> None:
-    with _connect() as conn:
-        conn.execute(
-            "INSERT OR IGNORE INTO project_skill(project_id, skill_id) VALUES (?, ?)",
-            (project_id, skill_id),
-        )
-        conn.commit()
+    _exec("UPDATE policy SET status='archived' WHERE name=?", (name,))
 
 _TRUST_TIER_TO_INT = {"tier1_system": 1, "tier2_internal": 2, "tier3_external": 3}
 
 def _payload_and_digest(obj: Any) -> tuple[dict, str]:
-    """Normalize a landscape model instance or canonical dict to
-    (canonical_payload, digest)."""
+    """(canonical_payload, digest) from a model instance or canonical dict."""
     if isinstance(obj, dict):
         return obj, content_digest(obj)
-    payload = obj._content_payload()
-    return payload, obj.digest
+    return obj._content_payload(), obj.digest
+
+def _place_body(digest: str, payload: dict) -> str | None:
+    """ADR 0002: inline canonical body, or None once the CAS file is durably written."""
+    body = canonical_json(payload)
+    if len(body.encode("utf-8")) <= INLINE_MAX_BYTES:
+        return body
+    cas_write(digest, body)
+    return None
+
+def _placed(obj: Any) -> tuple[dict, str, str | None]:
+    payload, digest = _payload_and_digest(obj)
+    return payload, digest, _place_body(digest, payload)
+
+def _resolved(row: sqlite3.Row, column: str) -> dict:
+    d = dict(row)
+    if d[column] is None:
+        d[column] = cas_read(d["digest"])
+    return d
+
+def _get_artifact(table: str, column: str, digest: str) -> dict:
+    with dbutil.connect() as conn:
+        row = conn.execute(f"SELECT * FROM {table} WHERE digest=?", (digest,)).fetchone()
+    if row is None:
+        raise LookupError(f"no {table} with digest {digest!r}")
+    return _resolved(row, column)
 
 def insert_evidence_ref(ref: Any, *, source_id: int) -> str:
-    """Persist an EvidenceRef (model or canonical dict). Returns the digest.
-
-    Re-inserting an existing digest is a no-op (content-addressed identity).
-    ``source_id`` is the mutable catalog FK captured at insert time;
-    ``trust_tier`` is copied from the payload so it cannot drift (ADR 0002 §5).
-    """
+    """Returns digest; an existing digest is a no-op. ``source_id`` is captured at insert;
+    ``trust_tier`` is copied from the payload (ADR 0002 §5)."""
     payload, digest = _payload_and_digest(ref)
-    body = canonical_json(payload)
     tier = _TRUST_TIER_TO_INT[payload["trust_tier"]]
-    inline = _place_body(digest, body)
-    with _connect() as conn:
-        conn.execute(
-            "INSERT OR IGNORE INTO evidence_ref"
-            "(digest, source_id, kind, locator, trust_tier, summary, body) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (
-                digest,
-                source_id,
-                payload["source_type"],
-                payload["canonical_uri"],
-                tier,
-                payload.get("why_selected", ""),
-                inline,
-            ),
-        )
-        conn.commit()
+    inline = _place_body(digest, payload)
+    _exec(
+        "INSERT OR IGNORE INTO evidence_ref"
+        "(digest, source_id, kind, locator, trust_tier, summary, body) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (
+            digest,
+            source_id,
+            payload["source_type"],
+            payload["canonical_uri"],
+            tier,
+            payload.get("why_selected", ""),
+            inline,
+        ),
+    )
     return digest
 
 def get_evidence_ref(digest: str) -> dict:
     """Fetch an evidence_ref row; ``body`` is always resolved (inline or CAS)."""
-    with _connect() as conn:
-        row = conn.execute(
-            "SELECT * FROM evidence_ref WHERE digest=?", (digest,)
-        ).fetchone()
-    if row is None:
-        raise LookupError(f"no evidence_ref with digest {digest!r}")
-    d = dict(row)
-    if d["body"] is None:
-        d["body"] = cas_read(digest)
-    return d
+    return _get_artifact("evidence_ref", "body", digest)
 
 def list_evidence_refs_for_source(source_id: int) -> list[dict]:
-    """All frozen evidence_ref rows captured for one catalog source.
-
-    Bodies are resolved (inline or CAS) and carry the canonical EvidenceRef
-    payload — immutable, digest-addressed. Assembly uses this as the
-    fallback when a source's live config is unusable (wave-9 L2): frozen
-    evidence already collected by intake is a valid pack input.
-    """
-    with _connect() as conn:
+    """Frozen evidence_ref rows for one source, bodies resolved; assembly's fallback when
+    the source's live config is unusable."""
+    with dbutil.connect() as conn:
         rows = conn.execute(
-            "SELECT * FROM evidence_ref WHERE source_id=? ORDER BY digest",
-            (source_id,),
+            "SELECT * FROM evidence_ref WHERE source_id=? ORDER BY digest", (source_id,)
         ).fetchall()
-    out = []
-    for row in rows:
-        d = dict(row)
-        if d["body"] is None:
-            d["body"] = cas_read(d["digest"])
-        out.append(d)
-    return out
+    return [_resolved(row, "body") for row in rows]
 
 def insert_landscape_snapshot(
     snapshot: Any, *, project_id: int, schema_version: int = 1
 ) -> str:
-    """Persist a LandscapeSnapshot (model or canonical dict). Returns digest.
-
-    Only the snapshot row is written; evidence_ref rows and snapshot_evidence
-    links are the caller's explicit responsibility (evidence needs a
-    source_id this model does not carry).
-    """
-    payload, digest = _payload_and_digest(snapshot)
-    manifest = canonical_json(payload)
-    inline = _place_body(digest, manifest)
-    with _connect() as conn:
-        conn.execute(
-            "INSERT OR IGNORE INTO landscape_snapshot"
-            "(digest, project_id, schema_version, manifest) VALUES (?, ?, ?, ?)",
-            (digest, project_id, schema_version, inline),
-        )
-        conn.commit()
+    """Returns digest. Writes only the snapshot row; evidence rows and links are the
+    caller's."""
+    _, digest, inline = _placed(snapshot)
+    _exec(
+        "INSERT OR IGNORE INTO landscape_snapshot"
+        "(digest, project_id, schema_version, manifest) VALUES (?, ?, ?, ?)",
+        (digest, project_id, schema_version, inline),
+    )
     return digest
 
 def get_landscape_snapshot(digest: str) -> dict:
     """Fetch a landscape_snapshot row; ``manifest`` is always resolved."""
-    with _connect() as conn:
-        row = conn.execute(
-            "SELECT * FROM landscape_snapshot WHERE digest=?", (digest,)
-        ).fetchone()
-    if row is None:
-        raise LookupError(f"no landscape_snapshot with digest {digest!r}")
-    d = dict(row)
-    if d["manifest"] is None:
-        d["manifest"] = cas_read(digest)
-    return d
+    return _get_artifact("landscape_snapshot", "manifest", digest)
 
 def link_snapshot_evidence(snapshot_digest: str, evidence_digest: str) -> None:
     """Record that a snapshot includes an evidence ref (insert-only join)."""
-    with _connect() as conn:
-        conn.execute(
-            "INSERT OR IGNORE INTO snapshot_evidence(snapshot_digest, evidence_digest) "
-            "VALUES (?, ?)",
-            (snapshot_digest, evidence_digest),
-        )
-        conn.commit()
+    _exec(
+        "INSERT OR IGNORE INTO snapshot_evidence(snapshot_digest, evidence_digest) "
+        "VALUES (?, ?)",
+        (snapshot_digest, evidence_digest),
+    )
 
 def list_snapshot_evidence(snapshot_digest: str) -> list[str]:
-    with _connect() as conn:
+    with dbutil.connect() as conn:
         rows = conn.execute(
             "SELECT evidence_digest FROM snapshot_evidence "
             "WHERE snapshot_digest=? ORDER BY evidence_digest",
@@ -573,246 +386,112 @@ def list_snapshot_evidence(snapshot_digest: str) -> list[str]:
 
 def insert_context_pack(pack: Any, *, schema_version: int = 1) -> str:
     """Persist a ContextPack (model or canonical dict). Returns the digest."""
-    payload, digest = _payload_and_digest(pack)
-    manifest = canonical_json(payload)
-    inline = _place_body(digest, manifest)
-    with _connect() as conn:
-        conn.execute(
-            "INSERT OR IGNORE INTO context_pack"
-            "(digest, snapshot_digest, role, schema_version, manifest) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (digest, payload["snapshot_digest"], payload["role"], schema_version, inline),
-        )
-        conn.commit()
+    payload, digest, inline = _placed(pack)
+    _exec(
+        "INSERT OR IGNORE INTO context_pack"
+        "(digest, snapshot_digest, role, schema_version, manifest) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (digest, payload["snapshot_digest"], payload["role"], schema_version, inline),
+    )
     return digest
 
 def get_context_pack(digest: str) -> dict:
-    with _connect() as conn:
-        row = conn.execute(
-            "SELECT * FROM context_pack WHERE digest=?", (digest,)
-        ).fetchone()
-    if row is None:
-        raise LookupError(f"no context_pack with digest {digest!r}")
-    d = dict(row)
-    if d["manifest"] is None:
-        d["manifest"] = cas_read(digest)
-    return d
+    return _get_artifact("context_pack", "manifest", digest)
 
 def insert_workflow_spec(
     spec: Any,
     *,
     project_id: int,
-    pack_digest: Optional[str] = None,
+    pack_digest: str | None = None,
     schema_version: int = 1,
 ) -> str:
     """Persist a WorkflowSpec (model or canonical dict). Returns the digest."""
-    payload, digest = _payload_and_digest(spec)
-    body = canonical_json(payload)
-    inline = _place_body(digest, body)
-    with _connect() as conn:
-        conn.execute(
-            "INSERT OR IGNORE INTO workflow_spec"
-            "(digest, project_id, name, schema_version, spec, pack_digest) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (digest, project_id, payload["name"], schema_version, inline, pack_digest),
-        )
-        conn.commit()
+    payload, digest, inline = _placed(spec)
+    _exec(
+        "INSERT OR IGNORE INTO workflow_spec"
+        "(digest, project_id, name, schema_version, spec, pack_digest) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (digest, project_id, payload["name"], schema_version, inline, pack_digest),
+    )
     return digest
 
 def get_workflow_spec(digest: str) -> dict:
-    with _connect() as conn:
-        row = conn.execute(
-            "SELECT * FROM workflow_spec WHERE digest=?", (digest,)
-        ).fetchone()
-    if row is None:
-        raise LookupError(f"no workflow_spec with digest {digest!r}")
-    d = dict(row)
-    if d["spec"] is None:
-        d["spec"] = cas_read(digest)
-    return d
+    return _get_artifact("workflow_spec", "spec", digest)
 
-def _print(obj: Any) -> None:
-    print(json.dumps(obj, indent=2, default=str))
+_ARGS = {
+    "name": {"required": True},
+    "project": {"required": True},
+    "kind": {"required": True},
+    "locator": {"required": True},
+    "description": {"default": ""},
+    "status": {"default": "active"},
+    "trust-tier": {"type": int, "default": 3},
+    "version": {"type": int, "required": True},
+    "version?": {"type": int},
+    "digest": {},
+    "config": {"default": "{}"},
+    "rule": {"required": True, "help": "JSON rule body"},
+}
 
-def main(argv: Optional[list[str]] = None) -> int:
-    p = argparse.ArgumentParser(prog="catalog.py", description=__doc__.splitlines()[0])
-    sub = p.add_subparsers(dest="cmd", required=True)
+_CLI = (
+    ("create-project", "name description",
+     lambda a: {"id": create_project(name=a.name, description=a.description)}),
+    ("get-project", "name", lambda a: get_project(a.name)),
+    ("list-projects", "status", lambda a: list_projects(a.status)),
+    ("archive-project", "name", lambda a: archive_project(a.name)),
+    ("create-component", "project name kind",
+     lambda a: {"id": create_component(project=a.project, name=a.name, kind=a.kind)}),
+    ("get-component", "project name", lambda a: get_component(a.project, a.name)),
+    ("list-components", "project status", lambda a: list_components(a.project, a.status)),
+    ("archive-component", "project name", lambda a: archive_component(a.project, a.name)),
+    ("create-source", "project name kind locator trust-tier",
+     lambda a: {"id": create_source(
+         project=a.project, name=a.name, kind=a.kind, locator=a.locator,
+         trust_tier=a.trust_tier,
+     )}),
+    ("get-source", "project name", lambda a: get_source(a.project, a.name)),
+    ("list-sources", "project status", lambda a: list_sources(a.project, a.status)),
+    ("archive-source", "project name", lambda a: archive_source(a.project, a.name)),
+    ("create-capability", "name description",
+     lambda a: {"id": create_capability(name=a.name, description=a.description)}),
+    ("get-capability", "name", lambda a: get_capability(a.name)),
+    ("list-capabilities", "status", lambda a: list_capabilities(a.status)),
+    ("archive-capability", "name", lambda a: archive_capability(a.name)),
+    ("create-skill", "name version locator digest",
+     lambda a: {"id": create_skill(
+         name=a.name, version=a.version, locator=a.locator, digest=a.digest
+     )}),
+    ("get-skill", "name version?", lambda a: get_skill(a.name, a.version)),
+    ("list-skills", "status", lambda a: list_skills(a.status)),
+    ("archive-skill", "name version", lambda a: archive_skill(a.name, a.version)),
+    ("create-environment", "name kind config",
+     lambda a: {"id": create_environment(
+         name=a.name, kind=a.kind, config=json.loads(a.config)
+     )}),
+    ("get-environment", "name", lambda a: get_environment(a.name)),
+    ("list-environments", "status", lambda a: list_environments(a.status)),
+    ("archive-environment", "name", lambda a: archive_environment(a.name)),
+    ("create-policy", "name kind rule",
+     lambda a: {"id": create_policy(name=a.name, kind=a.kind, rule=json.loads(a.rule))}),
+    ("get-policy", "name", lambda a: get_policy(a.name)),
+    ("list-policies", "status", lambda a: list_policies(a.status)),
+    ("archive-policy", "name", lambda a: archive_policy(a.name)),
+)
 
-    sub.add_parser("init", help="apply the shared schema (idempotent)")
-
-    sp = sub.add_parser("create-project")
-    sp.add_argument("--name", required=True)
-    sp.add_argument("--description", default="")
-    sp = sub.add_parser("get-project")
-    sp.add_argument("--name", required=True)
-    sp = sub.add_parser("list-projects")
-    sp.add_argument("--status", default="active")
-    sp = sub.add_parser("archive-project")
-    sp.add_argument("--name", required=True)
-
-    sp = sub.add_parser("create-component")
-    sp.add_argument("--project", required=True)
-    sp.add_argument("--name", required=True)
-    sp.add_argument("--kind", required=True)
-    sp = sub.add_parser("get-component")
-    sp.add_argument("--project", required=True)
-    sp.add_argument("--name", required=True)
-    sp = sub.add_parser("list-components")
-    sp.add_argument("--project", required=True)
-    sp.add_argument("--status", default="active")
-    sp = sub.add_parser("archive-component")
-    sp.add_argument("--project", required=True)
-    sp.add_argument("--name", required=True)
-
-    sp = sub.add_parser("create-source")
-    sp.add_argument("--project", required=True)
-    sp.add_argument("--name", required=True)
-    sp.add_argument("--kind", required=True)
-    sp.add_argument("--locator", required=True)
-    sp.add_argument("--trust-tier", type=int, default=3)
-    sp = sub.add_parser("get-source")
-    sp.add_argument("--project", required=True)
-    sp.add_argument("--name", required=True)
-    sp = sub.add_parser("list-sources")
-    sp.add_argument("--project", required=True)
-    sp.add_argument("--status", default="active")
-    sp = sub.add_parser("archive-source")
-    sp.add_argument("--project", required=True)
-    sp.add_argument("--name", required=True)
-
-    sp = sub.add_parser("create-capability")
-    sp.add_argument("--name", required=True)
-    sp.add_argument("--description", default="")
-    sp = sub.add_parser("get-capability")
-    sp.add_argument("--name", required=True)
-    sp = sub.add_parser("list-capabilities")
-    sp.add_argument("--status", default="active")
-    sp = sub.add_parser("archive-capability")
-    sp.add_argument("--name", required=True)
-
-    sp = sub.add_parser("create-skill")
-    sp.add_argument("--name", required=True)
-    sp.add_argument("--version", type=int, required=True)
-    sp.add_argument("--locator", required=True)
-    sp.add_argument("--digest")
-    sp = sub.add_parser("get-skill")
-    sp.add_argument("--name", required=True)
-    sp.add_argument("--version", type=int)
-    sp = sub.add_parser("list-skills")
-    sp.add_argument("--status", default="active")
-    sp = sub.add_parser("archive-skill")
-    sp.add_argument("--name", required=True)
-    sp.add_argument("--version", type=int, required=True)
-
-    sp = sub.add_parser("create-environment")
-    sp.add_argument("--name", required=True)
-    sp.add_argument("--kind", required=True)
-    sp.add_argument("--config", default="{}")
-    sp = sub.add_parser("get-environment")
-    sp.add_argument("--name", required=True)
-    sp = sub.add_parser("list-environments")
-    sp.add_argument("--status", default="active")
-    sp = sub.add_parser("archive-environment")
-    sp.add_argument("--name", required=True)
-
-    sp = sub.add_parser("create-policy")
-    sp.add_argument("--name", required=True)
-    sp.add_argument("--kind", required=True)
-    sp.add_argument("--rule", required=True, help="JSON rule body")
-    sp = sub.add_parser("get-policy")
-    sp.add_argument("--name", required=True)
-    sp = sub.add_parser("list-policies")
-    sp.add_argument("--status", default="active")
-    sp = sub.add_parser("archive-policy")
-    sp.add_argument("--name", required=True)
-
+def main(argv: list[str] | None = None) -> int:
+    p = subcommands(__doc__.splitlines()[0], [
+        ("init", (), "apply the shared schema (idempotent)"),
+        *((cmd, [("--" + f.rstrip("?"), _ARGS[f]) for f in flags.split()])
+          for cmd, flags, _handler in _CLI),
+    ], prog="catalog.py")
     args = p.parse_args(argv)
-    cmd = args.cmd
-
-    if cmd == "init":
+    if args.cmd == "init":
         init()
-        print(f"schema applied at {_db_path()}")
-    elif cmd == "create-project":
-        _print({"id": create_project(name=args.name, description=args.description)})
-    elif cmd == "get-project":
-        _print(get_project(args.name))
-    elif cmd == "list-projects":
-        _print(list_projects(args.status))
-    elif cmd == "archive-project":
-        archive_project(args.name)
-    elif cmd == "create-component":
-        _print({"id": create_component(project=args.project, name=args.name, kind=args.kind)})
-    elif cmd == "get-component":
-        _print(get_component(args.project, args.name))
-    elif cmd == "list-components":
-        _print(list_components(args.project, args.status))
-    elif cmd == "archive-component":
-        archive_component(args.project, args.name)
-    elif cmd == "create-source":
-        _print(
-            {
-                "id": create_source(
-                    project=args.project,
-                    name=args.name,
-                    kind=args.kind,
-                    locator=args.locator,
-                    trust_tier=args.trust_tier,
-                )
-            }
-        )
-    elif cmd == "get-source":
-        _print(get_source(args.project, args.name))
-    elif cmd == "list-sources":
-        _print(list_sources(args.project, args.status))
-    elif cmd == "archive-source":
-        archive_source(args.project, args.name)
-    elif cmd == "create-capability":
-        _print({"id": create_capability(name=args.name, description=args.description)})
-    elif cmd == "get-capability":
-        _print(get_capability(args.name))
-    elif cmd == "list-capabilities":
-        _print(list_capabilities(args.status))
-    elif cmd == "archive-capability":
-        archive_capability(args.name)
-    elif cmd == "create-skill":
-        _print(
-            {
-                "id": create_skill(
-                    name=args.name,
-                    version=args.version,
-                    locator=args.locator,
-                    digest=args.digest,
-                )
-            }
-        )
-    elif cmd == "get-skill":
-        _print(get_skill(args.name, args.version))
-    elif cmd == "list-skills":
-        _print(list_skills(args.status))
-    elif cmd == "archive-skill":
-        archive_skill(args.name, args.version)
-    elif cmd == "create-environment":
-        _print(
-            {
-                "id": create_environment(
-                    name=args.name, kind=args.kind, config=json.loads(args.config)
-                )
-            }
-        )
-    elif cmd == "get-environment":
-        _print(get_environment(args.name))
-    elif cmd == "list-environments":
-        _print(list_environments(args.status))
-    elif cmd == "archive-environment":
-        archive_environment(args.name)
-    elif cmd == "create-policy":
-        _print({"id": create_policy(name=args.name, kind=args.kind, rule=json.loads(args.rule))})
-    elif cmd == "get-policy":
-        _print(get_policy(args.name))
-    elif cmd == "list-policies":
-        _print(list_policies(args.status))
-    elif cmd == "archive-policy":
-        archive_policy(args.name)
+        print(f"schema applied at {dbutil.db_path()}")
+        return 0
+    out = {cmd: handler for cmd, _flags, handler in _CLI}[args.cmd](args)
+    if out is not None:
+        dbutil.print_json(out)
     return 0
 
 if __name__ == "__main__":

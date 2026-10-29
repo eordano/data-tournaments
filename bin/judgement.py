@@ -1,72 +1,53 @@
 #!/usr/bin/env python3
-"""
-judgement.py — judgement-fabric v0 Python side.
+"""judgement-fabric v0 Python side: schema bootstrap, pending-queue helpers,
+score writer, LLM-judge worker.
 
-Responsibilities:
-  1. Schema bootstrap (`init_db`) — creates the central fabric DB at
-     $DATA_TOURNAMENTS_HOME/judgements.db and seeds the
-     `code-style-tournament` rubric on first run.
-  2. Pending-queue helpers (`enqueue_for_match`, `list_pending`).
-     There is ONE pair rubric, DEFAULT_TEMPLATE_NAME (pair-wheel-v2), and
-     it carries the eight-verdict vocabulary. The card-prioritizer and
-     pair-wheel-v1 rubrics are gone; see VOCABULARY_RESET_NOTICE for what
-     that does to a database holding their judgements.
-     The no-rematch reuse gate is scoped by rater type: a machine verdict
-     never satisfies a human queue, a human verdict satisfies a machine
-     one.
-  3. Score writer (`write_judgement`) — writes 2 Score rows per
-     judgement, tagged with a shared rating_id UUID. Used by both the
-     LLM-judge worker and the LiveView UI (via a JSON-RPC bridge or
-     direct SQLite write — v0 takes the direct path since the LiveView
-     and Python both write to the same file).
-  4. LLM-judge worker (`run_llm_judge_for_pending`) — claims pending
-     rows whose config is rater_type='llm', calls llm-default with the
-     `express_judgement` tool, writes scores.
+DB: $DATA_TOURNAMENTS_HOME/judgements.db; schema in bin/judgement_schema.sql,
+shared with Elixir. ONE pair rubric, DEFAULT_TEMPLATE_NAME (pair-wheel-v2),
+carries the eight-verdict vocabulary; retired rubrics are covered by
+VOCABULARY_RESET_NOTICE. The no-rematch reuse gate is scoped by rater type:
+a machine verdict never satisfies a human queue, a human verdict satisfies a
+machine one. Each judgement writes 2 Score rows sharing a rating_id UUID; the
+LiveView writes the same SQLite file directly.
 
-The schema lives at bin/judgement_schema.sql so Python and Elixir can
-both reference it as the single source of truth.
-
-Usage as a CLI:
-  judgement.py init                           — bootstrap DB + seed rubric
-  judgement.py list-pending [--rater-type X]  — show pending rows
-  judgement.py run-llm                        — drain the LLM-judge queue
+CLI (debug aid; the importable functions are the real entry points):
+  judgement.py init
+  judgement.py list-pending [--rater-type X]
+  judgement.py run-llm
   judgement.py enqueue --tournament-db P --match-id M
-                                              — manual enqueue (debug)
   judgement.py export --rubric R [--rater-type X]
-                                              — JSONL export to stdout
-
-CLI is a debug aid; the real entry points are the importable functions.
 """
 from __future__ import annotations
 
-import argparse
+import hashlib
 import json
 import os
 import sqlite3
 import sys
 import uuid
-from datetime import datetime, timezone
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from typing import Any
+from urllib.parse import urlsplit
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from bin import llm_config as _llm_config  # noqa: E402  (needs _REPO_ROOT on sys.path)
-from bin.env_loader import load_dotenv as _load_dotenv  # noqa: E402
-from bin.swiss import DISCARD_VERDICTS  # noqa: E402  (the engine owns the vocabulary)
-from bin.swiss import known_verdicts as _engine_scored_verdicts  # noqa: E402
-from bin.swiss import pair_key  # noqa: E402  (one definition, shared with the engine)
-from bin.swiss import (  # noqa: E402
-    EVERY_ENQUEUABLE_RUBRIC_VERDICT_MUST_SCORE_OR_THE_ENGINE_SILENTLY_READS_IT_AS_SKIP,
+from bin import dbutil
+from bin import llm_config as _llm_config
+from bin.cliutil import subcommands
+from bin.env_loader import load_dotenv as _load_dotenv
+from bin.swiss import (
     A_DISCARD_EJECTS_THE_NAMED_SIDE_ONLY_NEVER_THE_ITEM_BESIDE_IT,
+    DISCARD_VERDICTS,
+    EVERY_ENQUEUABLE_RUBRIC_VERDICT_MUST_SCORE_OR_THE_ENGINE_SILENTLY_READS_IT_AS_SKIP,
+    pair_key,
 )
+from bin.swiss import known_verdicts as _engine_scored_verdicts
 
 _load_dotenv()
 
-DATA_HOME = Path(os.environ.get("DATA_TOURNAMENTS_HOME", "/tmp/data-tournaments"))
-DB_PATH = DATA_HOME / "judgements.db"
 SCHEMA_PATH = Path(__file__).parent / "judgement_schema.sql"
 
 DEFAULT_JUDGE_PROMPT_NAME = "judge-instructions"
@@ -106,14 +87,7 @@ JUDGEMENT_KINDS = ("pair", "single")
 JUDGEMENT_SUBJECTS = ("idea", "execution")
 
 def normalize_output_definition(outdef: dict) -> dict:
-    """Return the v2 shape of an output_definition with defaults applied.
-
-    THE single code path for legacy templates: absent judgement_kind means
-    'pair', absent subjects means ['execution'], absent wheel means {} —
-    exactly the semantics every pre-v2 template always had. Never mutates
-    the input; stored JSON stays byte-identical (old rubric versions keep
-    their exact stored semantics forever).
-    """
+    """v2 shape with defaults (pair / ['execution'] / no wheel); never mutates the input, so stored JSON stays byte-identical."""
     out = dict(outdef or {})
     out["judgement_kind"] = out.get("judgement_kind") or "pair"
     out["subjects"] = list(out.get("subjects") or ["execution"])
@@ -121,12 +95,7 @@ def normalize_output_definition(outdef: dict) -> dict:
     return out
 
 def validate_output_definition(outdef: dict) -> dict:
-    """Validate an output_definition at template registration time.
-
-    Returns the normalized v2 shape. Raises ValueError on: unknown
-    judgement_kind, unknown/empty subjects, unknown wheel positions, or a
-    wheel verdict that is not in verdict_enum.
-    """
+    """Normalized v2 shape; ValueError on any rubric-shape violation."""
     norm = normalize_output_definition(outdef)
     if norm["judgement_kind"] not in JUDGEMENT_KINDS:
         raise ValueError(
@@ -159,17 +128,12 @@ def register_template(
     name: str,
     version: int,
     output_definition: dict,
-    langfuse_prompt_name: Optional[str] = None,
+    langfuse_prompt_name: str | None = None,
     is_draft: bool = False,
 ) -> int:
-    """Insert a validated eval_template row; returns its id.
-
-    Validates the output_definition (wheel verdicts/positions, kind,
-    subjects) before writing — a template with an invalid wheel is refused.
-    Stores the definition exactly as given (no normalization on disk).
-    """
+    """Validate, then insert an eval_template row as given (no normalization on disk); returns its id."""
     validate_output_definition(output_definition)
-    with _connect() as conn:
+    with dbutil.connect() as conn:
         tpl_id = conn.execute(
             "INSERT INTO eval_template(name, version, output_definition, "
             "                          langfuse_prompt_name, is_draft) "
@@ -312,8 +276,6 @@ PAIR_WHEEL_JUDGE_INSTRUCTIONS = (
 )
 
 PAIR_IDEA_WHEEL_TEMPLATE_NAME = "pair-idea-wheel-v2"
-PAIR_IDEA_WHEEL_TEMPLATE_VERSION = 1
-PAIR_IDEA_WHEEL_PROMPT_NAME = "judge-instructions:pair-idea-wheel-v2"
 PAIR_IDEA_WHEEL_TEMPLATE_DEFINITION = {
     **PAIR_WHEEL_TEMPLATE_DEFINITION,
     "subjects": ["idea"],
@@ -338,7 +300,6 @@ PAIR_IDEA_WHEEL_JUDGE_INSTRUCTIONS = (
 )
 
 SINGLE_IDEA_TEMPLATE_NAME = "single-idea-v1"
-SINGLE_IDEA_PROMPT_NAME = "judge-instructions:single-idea-v1"
 SINGLE_IDEA_TEMPLATE_DEFINITION = {
     "judgement_kind": "single",
     "subjects": ["idea"],
@@ -378,7 +339,6 @@ SINGLE_IDEA_JUDGE_INSTRUCTIONS = (
 )
 
 SINGLE_EXECUTION_TEMPLATE_NAME = "single-execution-v1"
-SINGLE_EXECUTION_PROMPT_NAME = "judge-instructions:single-execution-v1"
 SINGLE_EXECUTION_TEMPLATE_DEFINITION = {
     "judgement_kind": "single",
     "subjects": ["execution"],
@@ -415,35 +375,18 @@ SINGLE_EXECUTION_JUDGE_INSTRUCTIONS = (
     "Confidence: how sure you are. Default 'mid'."
 )
 
-WHEEL_SEED_TEMPLATES = (
-    (
-        PAIR_WHEEL_TEMPLATE_NAME,
-        PAIR_WHEEL_TEMPLATE_VERSION,
-        PAIR_WHEEL_TEMPLATE_DEFINITION,
-        PAIR_WHEEL_PROMPT_NAME,
-        PAIR_WHEEL_JUDGE_INSTRUCTIONS,
-    ),
-    (
-        PAIR_IDEA_WHEEL_TEMPLATE_NAME,
-        PAIR_IDEA_WHEEL_TEMPLATE_VERSION,
-        PAIR_IDEA_WHEEL_TEMPLATE_DEFINITION,
-        PAIR_IDEA_WHEEL_PROMPT_NAME,
-        PAIR_IDEA_WHEEL_JUDGE_INSTRUCTIONS,
-    ),
-    (
-        SINGLE_IDEA_TEMPLATE_NAME,
-        1,
-        SINGLE_IDEA_TEMPLATE_DEFINITION,
-        SINGLE_IDEA_PROMPT_NAME,
-        SINGLE_IDEA_JUDGE_INSTRUCTIONS,
-    ),
-    (
-        SINGLE_EXECUTION_TEMPLATE_NAME,
-        1,
-        SINGLE_EXECUTION_TEMPLATE_DEFINITION,
-        SINGLE_EXECUTION_PROMPT_NAME,
-        SINGLE_EXECUTION_JUDGE_INSTRUCTIONS,
-    ),
+WHEEL_SEED_TEMPLATES = tuple(
+    (name, version, definition, f"{DEFAULT_JUDGE_PROMPT_NAME}:{name}", instructions)
+    for name, version, definition, instructions in (
+        (PAIR_WHEEL_TEMPLATE_NAME, PAIR_WHEEL_TEMPLATE_VERSION,
+         PAIR_WHEEL_TEMPLATE_DEFINITION, PAIR_WHEEL_JUDGE_INSTRUCTIONS),
+        (PAIR_IDEA_WHEEL_TEMPLATE_NAME, 1,
+         PAIR_IDEA_WHEEL_TEMPLATE_DEFINITION, PAIR_IDEA_WHEEL_JUDGE_INSTRUCTIONS),
+        (SINGLE_IDEA_TEMPLATE_NAME, 1,
+         SINGLE_IDEA_TEMPLATE_DEFINITION, SINGLE_IDEA_JUDGE_INSTRUCTIONS),
+        (SINGLE_EXECUTION_TEMPLATE_NAME, 1,
+         SINGLE_EXECUTION_TEMPLATE_DEFINITION, SINGLE_EXECUTION_JUDGE_INSTRUCTIONS),
+    )
 )
 
 DEFAULT_TEMPLATE_NAME = PAIR_WHEEL_TEMPLATE_NAME
@@ -481,8 +424,6 @@ assert "{pair_rubric}" in VOCABULARY_RESET_NOTICE, (
 
 FRONTIER_OPENROUTER_MODELS = _llm_config.FRONTIER_OPENROUTER_MODELS
 
-DEFAULT_JUDGE_PANEL_MODELS = FRONTIER_OPENROUTER_MODELS[:1]
-
 ONE_MACHINE_OPINION_IS_ENOUGH_TO_DISAGREE_WITH_A_HUMAN = (
     "the machine panel exists to produce human-versus-machine disagreement, "
     "and one machine opinion produces it. Three fanned every enqueue out to "
@@ -493,82 +434,47 @@ ONE_MACHINE_OPINION_IS_ENOUGH_TO_DISAGREE_WITH_A_HUMAN = (
     "outside the slice, so narrowing and widening are the same one-line edit."
 )
 
-def _openrouter_config(model: str) -> dict:
+def _default_judge_config(model: str | None = None) -> dict:
     return _llm_config.judge_config(model).as_dict()
 
-DEFAULT_LLM_CONFIG = _openrouter_config(FRONTIER_OPENROUTER_MODELS[0])
-
-def _connect(readonly: bool = False) -> sqlite3.Connection:
-    DATA_HOME.mkdir(parents=True, exist_ok=True)
-    if readonly:
-        uri = f"file:{DB_PATH}?mode=ro"
-        conn = sqlite3.connect(uri, uri=True)
-    else:
-        conn = sqlite3.connect(str(DB_PATH))
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA busy_timeout = 5000")
-    return conn
-
-def _now() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+DEFAULT_LLM_CONFIG = _default_judge_config()
 
 def init_db() -> None:
-    """Create the fabric DB and seed the ONE pair rubric. Idempotent.
-
-    Side effects on first run: pushes the judge instructions to Langfuse
-    Prompts (text-equality idempotent -- see bin/prompts.push), and, on a
-    database that already holds judgements made under a retired rubric,
-    prints VOCABULARY_RESET_NOTICE to stderr. That notice is the loud
-    part of the abandonment: nothing is migrated and nothing is backfilled.
-    """
-    DATA_HOME.mkdir(parents=True, exist_ok=True)
+    """Create the fabric DB and seed the rubrics; idempotent. The first run pushes the judge instructions to Langfuse Prompts (bin/prompts.push); a database holding judgements under a retired rubric records and prints VOCABULARY_RESET_NOTICE to stderr once. Nothing is migrated or backfilled."""
+    dbutil.data_home().mkdir(parents=True, exist_ok=True)
     schema_sql = SCHEMA_PATH.read_text(encoding="utf-8")
-    with _connect() as conn:
+    with dbutil.connect() as conn:
         conn.executescript(schema_sql)
         _migrate_pending_judgement(conn)
         from bin import optimizer_runs as _optimizer_runs
         _optimizer_runs.init()
-        announce_vocabulary_reset(conn)
         created = _seed_wheel_templates(conn)
         if PAIR_WHEEL_TEMPLATE_NAME in created:
             from bin import prompts as _prompts
-            _prompts.push(
-                DEFAULT_JUDGE_PROMPT_NAME,
-                PAIR_WHEEL_JUDGE_INSTRUCTIONS,
-                labels=["production"],
-            )
-            _prompts.push(
-                SEED_DOMAIN_BUILDER_PROMPT_NAME,
-                SEED_DOMAIN_BUILDER_INSTRUCTIONS,
-                labels=["production"],
-            )
+            for name, text in (
+                (DEFAULT_JUDGE_PROMPT_NAME, PAIR_WHEEL_JUDGE_INSTRUCTIONS),
+                (SEED_DOMAIN_BUILDER_PROMPT_NAME, SEED_DOMAIN_BUILDER_INSTRUCTIONS),
+            ):
+                _prompts.push(name, text, labels=["production"])
         _sync_default_llm_configs(
             conn, _template_id(conn, PAIR_WHEEL_TEMPLATE_NAME,
                                PAIR_WHEEL_TEMPLATE_VERSION)
         )
+        announce_vocabulary_reset(conn)
+
+_TEMPLATE_ID_SQL = "SELECT id FROM eval_template WHERE name=? AND version=?"
 
 def _existing_template(conn: sqlite3.Connection, name: str, version: int):
-    return conn.execute(
-        "SELECT id FROM eval_template WHERE name=? AND version=?",
-        (name, version),
-    ).fetchone()
+    return conn.execute(_TEMPLATE_ID_SQL, (name, version)).fetchone()
 
 def _template_id(conn: sqlite3.Connection, name: str, version: int) -> int:
-    row = conn.execute(
-        "SELECT id FROM eval_template WHERE name=? AND version=?",
-        (name, version),
-    ).fetchone()
+    row = conn.execute(_TEMPLATE_ID_SQL, (name, version)).fetchone()
     if row is None:
         raise LookupError(f"no template: {name} v{version}")
     return row["id"]
 
 def retired_corpus(conn: sqlite3.Connection) -> dict[str, int]:
-    """Ratings this database holds under a rubric the reset retired.
-
-    Keyed by "name vN". Empty on a database with nothing to abandon, which
-    is what keeps the notice from crying wolf on a fresh install.
-    """
+    """Ratings held under a retired rubric, keyed "name vN"; empty on a fresh install."""
     found: dict[str, int] = {}
     rows = conn.execute(
         "SELECT t.name AS name, t.version AS version, "
@@ -582,36 +488,35 @@ def retired_corpus(conn: sqlite3.Connection) -> dict[str, int]:
                 found[f"{row['name']} v{row['version']}"] = row["ratings"]
     return found
 
-def announce_vocabulary_reset(conn: sqlite3.Connection) -> Optional[str]:
-    """Tell the operator, once per init, that the old corpus no longer joins.
-
-    Returns the notice (also printed to stderr), or None when this database
-    holds no pre-reset judgement.
-    """
+def announce_vocabulary_reset(conn: sqlite3.Connection) -> str | None:
+    """Record (immutable ledger row) and print the reset notice once per database."""
+    if conn.execute(
+        "SELECT 1 FROM operator_notice WHERE name=?", (VOCABULARY_RESET,)
+    ).fetchone():
+        return None
     found = retired_corpus(conn)
     if not found:
         return None
     notice = VOCABULARY_RESET_NOTICE.format(
         reset=VOCABULARY_RESET,
         ratings=sum(found.values()),
-        db=DB_PATH,
+        db=dbutil.db_path(),
         rubrics=", ".join(sorted(found)),
         pair_rubric=PAIR_WHEEL_TEMPLATE_NAME,
         idea_rubric=PAIR_IDEA_WHEEL_TEMPLATE_NAME,
         version=PAIR_WHEEL_TEMPLATE_VERSION,
     )
+    inserted = conn.execute(
+        "INSERT OR IGNORE INTO operator_notice(name,detail) VALUES (?,?)",
+        (VOCABULARY_RESET, notice),
+    ).rowcount
+    if not inserted:
+        return None
     print(notice, file=sys.stderr)
     return notice
 
 def _seed_wheel_templates(conn: sqlite3.Connection) -> set[str]:
-    """Seed every registered rubric. Idempotent; returns the names created.
-
-    The existence check and the INSERT run in ONE ``BEGIN IMMEDIATE``
-    transaction: eval_template carries UNIQUE(name, version), so an unlocked
-    check-then-insert lets a concurrent init_db abort on the constraint
-    instead of finding the row. The Langfuse push happens AFTER the commit,
-    because a network call has no business holding a write lock.
-    """
+    """Seed every registered rubric; returns the names created. Existence check and INSERT share ONE ``BEGIN IMMEDIATE`` (UNIQUE(name, version) would abort a concurrent init_db otherwise); the Langfuse push runs after the commit."""
     from bin import prompts as _prompts
 
     created: set[str] = set()
@@ -644,58 +549,132 @@ def _seed_wheel_templates(conn: sqlite3.Connection) -> set[str]:
     return created
 
 def _sync_default_llm_configs(conn: sqlite3.Connection, template_id: int) -> None:
-    """Keep the one pair rubric on DEFAULT_JUDGE_PANEL_MODELS.
+    """Select one canonical full-config row without rewriting queued provenance."""
+    desired = json.dumps(
+        _default_judge_config(), sort_keys=True, separators=(",", ":")
+    )
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        rows = conn.execute(
+            "SELECT id, rater_config FROM job_configuration "
+            "WHERE template_id=? AND rater_type='llm' AND status='active' "
+            "ORDER BY id",
+            (template_id,),
+        ).fetchall()
+        keep_id = None
+        stale: list[sqlite3.Row] = []
+        for row in rows:
+            try:
+                canonical = json.dumps(
+                    json.loads(row["rater_config"]),
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+            except (TypeError, json.JSONDecodeError):
+                canonical = ""
+            if canonical == desired and keep_id is None:
+                keep_id = int(row["id"])
+            else:
+                stale.append(row)
 
-    Reuse a legacy active row for each panel model so already-enqueued
-    judgements immediately pick up the new configuration, then archive every
-    active llm row the panel no longer names -- see
-    ONE_MACHINE_OPINION_IS_ENOUGH_TO_DISAGREE_WITH_A_HUMAN for why the slice
-    is one model wide.
-    """
+        if keep_id is None:
+            keep_id = int(
+                conn.execute(
+                    "INSERT INTO job_configuration"
+                    "(template_id,rater_type,rater_config) VALUES (?,'llm',?)",
+                    (template_id, desired),
+                ).lastrowid
+            )
+
+        for row in stale:
+            _requeue_pending_for_config(
+                conn,
+                old_config_id=int(row["id"]),
+                new_config_id=keep_id,
+            )
+        if stale:
+            placeholders = ",".join("?" for _ in stale)
+            conn.execute(
+                f"UPDATE job_configuration SET status='archived' "
+                f"WHERE id IN ({placeholders})",
+                [int(row["id"]) for row in stale],
+            )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def _requeue_pending_for_config(
+    conn: sqlite3.Connection, *, old_config_id: int, new_config_id: int
+) -> None:
+    """Supersede pending work under a retired provider with append-only lineage."""
+    reason = "provider configuration superseded; requeued without rebinding provenance"
     rows = conn.execute(
-        "SELECT id, rater_config FROM job_configuration "
-        "WHERE template_id=? AND rater_type='llm' AND status='active' ORDER BY id",
-        (template_id,),
+        "SELECT id,tournament_db_path,match_id,trace_id,trace_payload,pair_key,"
+        "content_a,content_b,domain_id FROM pending_judgement "
+        "WHERE config_id=? AND status='pending' ORDER BY id",
+        (old_config_id,),
     ).fetchall()
-    by_model = {}
-    legacy = []
     for row in rows:
-        try:
-            model = json.loads(row["rater_config"]).get("model")
-        except (TypeError, json.JSONDecodeError):
-            model = None
-        if model in DEFAULT_JUDGE_PANEL_MODELS and model not in by_model:
-            by_model[model] = row["id"]
+        existing = conn.execute(
+            "SELECT id FROM pending_judgement WHERE config_id=? "
+            "AND status IN ('pending','done') "
+            "AND pair_key IS ? AND tournament_db_path=? AND match_id=? "
+            "AND trace_id IS ? AND trace_payload=? AND content_a IS ? "
+            "AND content_b IS ? AND domain_id IS ? "
+            "ORDER BY CASE status WHEN 'done' THEN 0 ELSE 1 END,id LIMIT 1",
+            (
+                new_config_id,
+                row["pair_key"],
+                row["tournament_db_path"],
+                row["match_id"],
+                row["trace_id"],
+                row["trace_payload"],
+                row["content_a"],
+                row["content_b"],
+                row["domain_id"],
+            ),
+        ).fetchone()
+        if existing is None:
+            new_pending_id = int(
+                conn.execute(
+                    "INSERT INTO pending_judgement("
+                    "config_id,tournament_db_path,match_id,trace_id,trace_payload,"
+                    "pair_key,content_a,content_b,domain_id) "
+                    "VALUES (?,?,?,?,?,?,?,?,?)",
+                    (
+                        new_config_id,
+                        row["tournament_db_path"],
+                        row["match_id"],
+                        row["trace_id"],
+                        row["trace_payload"],
+                        row["pair_key"],
+                        row["content_a"],
+                        row["content_b"],
+                        row["domain_id"],
+                    ),
+                ).lastrowid
+            )
         else:
-            legacy.append(row["id"])
-
-    for model in DEFAULT_JUDGE_PANEL_MODELS:
-        config = json.dumps(_openrouter_config(model))
-        if model in by_model:
-            conn.execute(
-                "UPDATE job_configuration SET rater_config=? WHERE id=?",
-                (config, by_model[model]),
-            )
-        elif legacy:
-            row_id = legacy.pop(0)
-            conn.execute(
-                "UPDATE job_configuration SET rater_config=? WHERE id=?",
-                (config, row_id),
-            )
-        else:
-            conn.execute(
-                "INSERT INTO job_configuration(template_id, rater_type, rater_config) "
-                "VALUES (?, 'llm', ?)",
-                (template_id, config),
-            )
-
-    if legacy:
-        placeholders = ",".join("?" for _ in legacy)
+            new_pending_id = int(existing["id"])
         conn.execute(
-            f"UPDATE job_configuration SET status='archived' WHERE id IN ({placeholders})",
-            legacy,
+            "UPDATE pending_judgement SET status='superseded',error_message=?,"
+            "completed_at=? WHERE id=? AND status='pending'",
+            (reason, dbutil.now_sql(), int(row["id"])),
         )
-    conn.commit()
+        conn.execute(
+            "INSERT INTO pending_judgement_requeue("
+            "old_pending_id,new_pending_id,old_config_id,new_config_id,reason) "
+            "VALUES (?,?,?,?,?)",
+            (int(row["id"]), new_pending_id, old_config_id, new_config_id, reason),
+        )
+
+_PENDING_JOIN = (
+    "FROM pending_judgement p "
+    "JOIN job_configuration c ON c.id = p.config_id "
+    "JOIN eval_template t ON t.id = c.template_id"
+)
 
 _POST_V0_COLUMNS = (
     ("pending_judgement", "domain_id", "INTEGER REFERENCES domain(id)"),
@@ -714,39 +693,54 @@ _POST_V0_INDEXES = (
     "WHERE status='pending' AND pair_key IS NOT NULL",
 )
 
-def _migrate_pending_judgement(conn) -> None:
-    """Idempotent ALTER TABLE + backfill for columns added after v0.
+_PENDING_REQUEUE_CONSISTENCY_TRIGGER = """
+CREATE TRIGGER IF NOT EXISTS pending_judgement_requeue_consistent
+  BEFORE INSERT ON pending_judgement_requeue
+  WHEN NOT EXISTS (
+    SELECT 1
+      FROM pending_judgement old_p
+      JOIN pending_judgement new_p
+        ON new_p.id = NEW.new_pending_id
+     WHERE old_p.id = NEW.old_pending_id
+       AND old_p.config_id = NEW.old_config_id
+       AND new_p.config_id = NEW.new_config_id
+       AND old_p.status = 'superseded'
+       AND new_p.status IN ('pending', 'done')
+       AND new_p.pair_key IS old_p.pair_key
+       AND new_p.tournament_db_path = old_p.tournament_db_path
+       AND new_p.match_id = old_p.match_id
+       AND new_p.trace_id IS old_p.trace_id
+       AND new_p.trace_payload = old_p.trace_payload
+       AND new_p.content_a IS old_p.content_a
+       AND new_p.content_b IS old_p.content_b
+       AND new_p.domain_id IS old_p.domain_id
+  )
+  BEGIN
+    SELECT RAISE(ABORT, 'pending judgement requeue lineage is inconsistent');
+  END
+"""
 
-    Runs after the schema script, so the tables always exist. Adding a
-    column twice is an error in SQLite, hence the PRAGMA check; the index
-    and backfill passes are no-ops once they have run.
-    """
+def _migrate_pending_judgement(conn) -> None:
+    """Add post-v0 columns before installing triggers that reference them."""
     for table, column, decl in _POST_V0_COLUMNS:
         cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
         if column not in cols:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
     for ddl in _POST_V0_INDEXES:
         conn.execute(ddl)
+    conn.execute(_PENDING_REQUEUE_CONSISTENCY_TRIGGER)
     conn.commit()
     backfill_pair_keys(conn)
 
 def backfill_pair_keys(conn=None) -> int:
-    """Give every pair-shaped judgement row its content snapshot and pair key.
-
-    Idempotent: only rows with a NULL pair_key are considered, and rows that
-    are not a pair (single-subject judgements, byes) are left NULL forever.
-    Returns the number of pending rows keyed.
-    """
+    """Snapshot + pair key for every pair-shaped row with NULL pair_key; non-pair rows (single-subject, byes) stay NULL. Returns rows keyed."""
     if conn is None:
-        with _connect() as own:
+        with dbutil.connect() as own:
             return backfill_pair_keys(own)
     rows = conn.execute(
         "SELECT p.id, p.trace_payload, p.content_a, p.content_b, "
         "       t.name AS rubric, t.version AS rubric_version "
-        "FROM pending_judgement p "
-        "JOIN job_configuration c ON c.id = p.config_id "
-        "JOIN eval_template t ON t.id = c.template_id "
-        "WHERE p.pair_key IS NULL"
+        f"{_PENDING_JOIN} WHERE p.pair_key IS NULL"
     ).fetchall()
     keyed = 0
     for row in rows:
@@ -775,22 +769,17 @@ def backfill_pair_keys(conn=None) -> int:
     conn.commit()
     return keyed
 
-def get_template(name: str, version: Optional[int] = None) -> dict:
+def get_template(name: str, version: int | None = None) -> dict:
     """Fetch a template by name (latest non-draft version if version is None)."""
-    with _connect(readonly=True) as conn:
-        if version is None:
-            row = conn.execute(
-                "SELECT id, name, version, output_definition "
-                "FROM eval_template WHERE name=? AND is_draft=0 "
-                "ORDER BY version DESC LIMIT 1",
-                (name,),
-            ).fetchone()
-        else:
-            row = conn.execute(
-                "SELECT id, name, version, output_definition "
-                "FROM eval_template WHERE name=? AND version=?",
-                (name, version),
-            ).fetchone()
+    where, params = (
+        ("is_draft=0", (name,)) if version is None else ("version=?", (name, version))
+    )
+    with dbutil.connect(readonly=True) as conn:
+        row = conn.execute(
+            "SELECT id, name, version, output_definition FROM eval_template "
+            f"WHERE name=? AND {where} ORDER BY version DESC LIMIT 1",
+            params,
+        ).fetchone()
         if row is None:
             raise LookupError(f"no template: {name} v{version}")
         return {
@@ -805,62 +794,44 @@ def get_template(name: str, version: Optional[int] = None) -> dict:
 def list_active_configs(template_name: str) -> list[dict]:
     """Active job configurations for a given rubric, by name."""
     tpl = get_template(template_name)
-    with _connect(readonly=True) as conn:
+    with dbutil.connect(readonly=True) as conn:
         rows = conn.execute(
             "SELECT id, template_id, rater_type, rater_config, sampling, status "
             "FROM job_configuration WHERE template_id=? AND status='active'",
             (tpl["id"],),
         ).fetchall()
-        return [
-            {
-                "id": r["id"],
-                "template_id": r["template_id"],
-                "rater_type": r["rater_type"],
-                "rater_config": json.loads(r["rater_config"]),
-                "sampling": r["sampling"],
-                "status": r["status"],
-            }
-            for r in rows
-        ]
+        return [{**dict(r), "rater_config": json.loads(r["rater_config"])} for r in rows]
 
 SNAPSHOT_MAX_CHARS = 200_000
 
-def _read_source_text(ref: str) -> Optional[str]:
-    try:
-        path = Path(ref)
-        if not path.is_file():
-            return None
-        return path.read_text(encoding="utf-8", errors="replace")[:SNAPSHOT_MAX_CHARS]
-    except (OSError, ValueError):
-        return None
-
-def _side_snapshot(card: Any, ref: Any) -> Optional[str]:
-    """The judged text of one side, or None when there is no text to judge.
-
-    A path is content only once it has been read. An unreadable ref yields
-    None rather than the ref string, because a pair keyed by a filename would
-    collide with every other unreadable ref of that name and would change
-    identity the moment the file moved.
-    """
+def _side_snapshot(card: Any, ref: Any) -> str | None:
+    """The judged text of one side, or None; an unreadable ref yields None, not the ref string (a pair keyed by filename would collide with every other unreadable ref of that name)."""
     if isinstance(card, dict):
         text = card.get("body") or card.get("text") or card.get("title")
         if text:
             return str(text)[:SNAPSHOT_MAX_CHARS]
     if isinstance(ref, str) and ref.strip():
-        return _read_source_text(ref)
+        try:
+            path = Path(ref)
+            if path.is_file():
+                return path.read_text(encoding="utf-8", errors="replace")[:SNAPSHOT_MAX_CHARS]
+        except (OSError, ValueError):
+            pass
     return None
 
-def snapshot_pair(payload: dict) -> tuple[Optional[str], Optional[str]]:
-    """Resolve a trace payload into the two texts judged.
+def _sides(payload: dict, stored=(None, None)) -> tuple:
+    """Per side, the stored content or else a fresh snapshot of the payload's card/input."""
+    return tuple(
+        s if s is not None
+        else _side_snapshot(payload.get(f"card_{k}"), payload.get(f"input_{k}"))
+        for k, s in zip("ab", stored)
+    )
 
-    Card-shaped rows already carry the content; match-shaped rows carry only
-    a file ref, which is read ONCE, here, at enqueue time. Returns (None, None)
-    for payloads that are not a pair (single-subject rows, byes).
-    """
+def snapshot_pair(payload: dict) -> tuple[str | None, str | None]:
+    """The two texts judged, read ONCE at enqueue time (card rows carry content; match rows carry a file ref). (None, None) for non-pair payloads."""
     if not isinstance(payload, dict):
         return None, None
-    a = _side_snapshot(payload.get("card_a"), payload.get("input_a"))
-    b = _side_snapshot(payload.get("card_b"), payload.get("input_b"))
+    a, b = _sides(payload)
     if a is None or b is None:
         return None, None
     return a, b
@@ -871,15 +842,7 @@ REUSE_SATISFIED_BY: dict[str, tuple[str, ...]] = {
 }
 
 def satisfying_rater_types(rater_type: str) -> tuple[str, ...]:
-    """Which raters' verdicts may stand in for ``rater_type``'s own queue.
-
-    docs/design/priority-tournament.md: the judgements a person makes are
-    the product, so a machine verdict must never foreclose the human
-    comparison the tournament exists to collect. A human verdict may stand
-    in for a machine one — the asymmetry is the point. Any other rater type
-    is satisfied only by itself, so an unrecognised rater is never silenced
-    by a machine.
-    """
+    """Rater types whose verdicts satisfy ``rater_type``'s queue: a human verdict stands in for a machine one, never the reverse (docs/design/priority-tournament.md); any other type only by itself."""
     return REUSE_SATISFIED_BY.get(rater_type, (rater_type,))
 
 def _rating_rater_types(conn, rating_id: str) -> set[str]:
@@ -898,16 +861,9 @@ def _rating_rater_types(conn, rating_id: str) -> set[str]:
     return types
 
 def _find_judgement_by_pair(conn, key: str,
-                            rater_types: Optional[Sequence[str]] = None
-                            ) -> Optional[str]:
-    """The rating in effect for this pair, read from RESOLVED pending rows.
-
-    Resolved pending rows are the only source: score.pair_key is derived
-    from the pending row it belongs to (see backfill_pair_keys), so a
-    keyed score row can never name a pair its pending row does not, and
-    answering from score would bypass the revision chain and hand back a
-    superseded rating.
-    """
+                            rater_types: Sequence[str] | None = None
+                            ) -> str | None:
+    """Rating in effect for this pair, read from RESOLVED pending rows only: answering from score would bypass the revision chain."""
     wanted = set(rater_types) if rater_types is not None else None
     for row in conn.execute(
         "SELECT id, rating_id FROM pending_judgement "
@@ -921,46 +877,20 @@ def _find_judgement_by_pair(conn, key: str,
     return None
 
 def find_judgement_by_pair(key: str, *,
-                           for_rater_type: Optional[str] = None
-                           ) -> Optional[str]:
-    """The rating_id already recorded for this content pair, or None.
-
-    Follows the revision chain, so the answer is the rating currently in
-    effect rather than a superseded one. Derive the key with
-    ``pair_key(content_a, content_b, rubric_id, rubric_version)``.
-
-    ``for_rater_type`` names the queue asking. Omit it to ask "has anybody
-    judged this pair"; pass 'human' to ask "has a PERSON judged this pair",
-    which is the question the no-rematch rule must answer before it declines
-    to ask a person again.
-    """
+                           for_rater_type: str | None = None
+                           ) -> str | None:
+    """rating_id in effect for this content pair (follows the revision chain), or None. Key via ``pair_key(content_a, content_b, rubric_id, rubric_version)``; ``for_rater_type`` None asks "has anybody judged this", 'human' asks "has a PERSON", the no-rematch rule's question."""
     rater_types = (
         None if for_rater_type is None else satisfying_rater_types(for_rater_type)
     )
-    with _connect(readonly=True) as conn:
+    with dbutil.connect(readonly=True) as conn:
         return _find_judgement_by_pair(conn, key, rater_types)
 
-def pair_key_of_pending(pending_id: int) -> Optional[str]:
-    """The stored pair key of one pending row (None for non-pair rows)."""
-    with _connect(readonly=True) as conn:
-        row = conn.execute(
-            "SELECT pair_key FROM pending_judgement WHERE id=?", (pending_id,)
-        ).fetchone()
-        return row["pair_key"] if row is not None else None
-
 class EnqueueOutcome(list):
-    """The inserted pending ids, plus the pair identity they resolved to.
+    """Inserted pending ids plus ``pair_key``/``existing_rating_id``; the reuse gate is per rater type, so a non-empty list and a non-null ``existing_rating_id`` can coexist."""
 
-    A list of pending_judgement ids for every existing caller; `pair_key` and
-    `existing_rating_id` say why the list may be empty — an already-judged
-    pair is never re-asked of the rater it was already asked of, and its
-    prior rating is the answer instead. The reuse gate is per rater type, so
-    a non-empty list and a non-null `existing_rating_id` can coexist: a
-    machine already answered, a person has still never been asked.
-    """
-
-    def __init__(self, pending_ids=(), *, pair_key: Optional[str] = None,
-                 existing_rating_id: Optional[str] = None):
+    def __init__(self, pending_ids=(), *, pair_key: str | None = None,
+                 existing_rating_id: str | None = None):
         super().__init__(pending_ids)
         self.pair_key = pair_key
         self.existing_rating_id = existing_rating_id
@@ -970,36 +900,11 @@ def enqueue_for_match(
     tournament_db_path: str,
     match_id: int,
     template_name: str = DEFAULT_TEMPLATE_NAME,
-    trace_id: Optional[str] = None,
-    payload: Optional[dict] = None,
-    domain_id: Optional[int] = None,
+    trace_id: str | None = None,
+    payload: dict | None = None,
+    domain_id: int | None = None,
 ) -> EnqueueOutcome:
-    """For each active config on this rubric, insert a pending row.
-
-    Returns an EnqueueOutcome (a list of inserted pending_judgement ids).
-    Three things stop a row from being written:
-      - the pair already carries a completed judgement THAT RATER TYPE
-        accepts under this rubric version — nothing already judged is
-        re-asked of the same kind of rater, and the outcome's
-        existing_rating_id is that prior rating. The gate is scoped by
-        :func:`satisfying_rater_types`: a machine verdict never stands in
-        for a person's, so the LLM drain cannot silently foreclose the human
-        comparison the tournament exists to collect;
-      - the pair is already queued, unresolved, for the same config;
-      - a row already exists for (config_id, tournament_db_path, match_id),
-        the pre-pair-key idempotency rule, which still governs rows whose
-        content could not be snapshotted.
-
-    All three are SELECTs the INSERT depends on, so they run inside ONE
-    ``BEGIN IMMEDIATE`` transaction (the shape bin/campaigns.py uses in five
-    places) and the pair stop is backed in SQL by
-    ``idx_pending_one_open_row_per_config_pair``. Read unlocked they are
-    advisory: two concurrent enqueues of the same pair both see "not
-    queued" and both insert, and the same person is asked twice.
-
-    `payload` overrides the tournament-DB read, for callers that hold the
-    content already; the row is snapshotted from it either way.
-    """
+    """One pending row per active config on this rubric. A row is withheld when the pair already has a completed judgement THAT RATER TYPE accepts (:func:`satisfying_rater_types`; existing_rating_id is that rating), is already queued unresolved for the config, or (config_id, tournament_db_path, match_id) exists (the rule still governing rows whose content could not be snapshotted). SELECTs and INSERT share ONE ``BEGIN IMMEDIATE`` (backed by ``idx_pending_one_open_row_per_config_pair``): read unlocked, two concurrent enqueues both insert and the same person is asked twice. ``payload`` overrides the tournament-DB read."""
     if payload is None:
         payload = _trace_payload(tournament_db_path, match_id)
     if payload is None:
@@ -1013,9 +918,14 @@ def enqueue_for_match(
     )
     configs = list_active_configs(template_name)
     inserted: list[int] = []
-    prior_by_rater: dict[str, Optional[str]] = {}
-    reused: Optional[str] = None
-    with _connect() as conn:
+    prior_by_rater: dict[str, str | None] = {}
+    reused: str | None = None
+    with dbutil.connect() as conn:
+        def queued(where: str, *params) -> bool:
+            return conn.execute(
+                f"SELECT id FROM pending_judgement WHERE config_id=? AND {where}", params
+            ).fetchone() is not None
+
         conn.execute("BEGIN IMMEDIATE")
         try:
             for cfg in configs:
@@ -1028,18 +938,11 @@ def enqueue_for_match(
                 if prior is not None:
                     reused = reused or prior
                     continue
-                existing = conn.execute(
-                    "SELECT id FROM pending_judgement "
-                    "WHERE config_id=? AND tournament_db_path=? AND match_id=?",
-                    (cfg["id"], tournament_db_path, match_id),
-                ).fetchone()
-                if existing is not None:
+                if queued("tournament_db_path=? AND match_id=?",
+                          cfg["id"], tournament_db_path, match_id):
                     continue
-                if key is not None and conn.execute(
-                    "SELECT id FROM pending_judgement "
-                    "WHERE config_id=? AND pair_key=? AND status='pending'",
-                    (cfg["id"], key),
-                ).fetchone() is not None:
+                if key is not None and queued("pair_key=? AND status='pending'",
+                                              cfg["id"], key):
                     continue
                 pid = conn.execute(
                     "INSERT INTO pending_judgement(config_id, tournament_db_path, "
@@ -1064,25 +967,21 @@ def enqueue_for_match(
             raise
     return EnqueueOutcome(inserted, pair_key=key, existing_rating_id=reused)
 
-def _trace_payload(tournament_db_path: str, match_id: int) -> Optional[dict]:
+def _trace_payload(tournament_db_path: str, match_id: int) -> dict | None:
     """Read the match row from the tournament DB and shape it for raters."""
     if not Path(tournament_db_path).exists():
         return None
     conn = sqlite3.connect(f"file:{tournament_db_path}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
+    core = "SELECT id, round, slot, input_a, input_b, is_bye, conclusion"
     try:
         row = conn.execute(
-            "SELECT id, round, slot, input_a, input_b, is_bye, conclusion, "
-            "synthesis, winner_id, winner_reasoning, trace_id "
+            f"{core}, synthesis, winner_id, winner_reasoning, trace_id "
             "FROM matches WHERE id=?",
             (match_id,),
         ).fetchone()
     except sqlite3.OperationalError:
-        row = conn.execute(
-            "SELECT id, round, slot, input_a, input_b, is_bye, conclusion "
-            "FROM matches WHERE id=?",
-            (match_id,),
-        ).fetchone()
+        row = conn.execute(f"{core} FROM matches WHERE id=?", (match_id,)).fetchone()
     finally:
         conn.close()
     if row is None:
@@ -1104,19 +1003,17 @@ def _trace_payload(tournament_db_path: str, match_id: int) -> Optional[dict]:
             payload[field] = None
     return payload
 
-def list_pending(rater_type: Optional[str] = None, limit: int = 50) -> list[dict]:
+def list_pending(rater_type: str | None = None, limit: int = 50) -> list[dict]:
     """Return pending rows, optionally filtered to one rater type."""
     sql = (
         "SELECT p.id, p.config_id, p.tournament_db_path, p.match_id, "
-        "       p.trace_id, p.trace_payload, p.pair_key, p.created_at, "
+        "       p.trace_id, p.trace_payload, p.pair_key, "
         "       c.rater_type, c.rater_config, "
         "       t.name AS template_name, t.version AS template_version, "
         "       t.output_definition, d.name AS domain_name, "
         "       d.description AS domain_description, "
-        "       d.judge_prompt AS judge_prompt_name "
-        "FROM pending_judgement p "
-        "JOIN job_configuration c ON c.id = p.config_id "
-        "JOIN eval_template t ON t.id = c.template_id "
+        "       d.judge_prompt AS judge_prompt_name, p.created_at "
+        f"{_PENDING_JOIN} "
         "LEFT JOIN domain d ON d.id = p.domain_id "
         "WHERE p.status='pending' "
     )
@@ -1126,57 +1023,43 @@ def list_pending(rater_type: Optional[str] = None, limit: int = 50) -> list[dict
         params.append(rater_type)
     sql += "ORDER BY p.created_at ASC LIMIT ?"
     params.append(limit)
-    with _connect(readonly=True) as conn:
-        rows = conn.execute(sql, tuple(params)).fetchall()
+    with dbutil.connect(readonly=True) as conn:
         return [
             {
-                "id": r["id"],
-                "config_id": r["config_id"],
-                "tournament_db_path": r["tournament_db_path"],
-                "match_id": r["match_id"],
-                "trace_id": r["trace_id"],
+                **dict(r),
                 "trace_payload": json.loads(r["trace_payload"]),
-                "pair_key": r["pair_key"],
-                "rater_type": r["rater_type"],
                 "rater_config": json.loads(r["rater_config"]),
-                "template_name": r["template_name"],
-                "template_version": r["template_version"],
                 "output_definition": normalize_output_definition(
                     json.loads(r["output_definition"])
                 ),
-                "domain_name": r["domain_name"],
-                "domain_description": r["domain_description"],
-                "judge_prompt_name": r["judge_prompt_name"],
-                "created_at": r["created_at"],
             }
-            for r in rows
+            for r in conn.execute(sql, tuple(params)).fetchall()
         ]
 
 _PENDING_ROW_SQL = (
     "SELECT p.id, p.config_id, p.tournament_db_path, p.match_id, "
-    "       p.trace_id, p.pair_key, c.template_id, "
-    "       t.version AS template_version, t.output_definition "
-    "FROM pending_judgement p "
-    "JOIN job_configuration c ON c.id = p.config_id "
-    "JOIN eval_template t ON t.id = c.template_id "
+    "       p.trace_id, p.pair_key, p.status, c.template_id, "
+    f"       t.version AS template_version, t.output_definition {_PENDING_JOIN} "
     "WHERE p.id=?"
 )
 
-def _validated_entries(
+def _pending_row(conn, pending_id: int) -> sqlite3.Row:
+    prow = conn.execute(_PENDING_ROW_SQL, (pending_id,)).fetchone()
+    if prow is None:
+        raise LookupError(f"pending {pending_id} not found")
+    return prow
+
+def _write_rating(
+    conn,
     prow,
-    *,
-    verdict: Optional[str],
-    confidence: Optional[str],
-    rationale: Optional[str],
-    subject_verdicts: Optional[dict],
-) -> list[tuple]:
-    """THE single validation path for score writes (shared by
-    write_judgement and revise_judgement). Normalizes the template's
-    output_definition, resolves the call shape (legacy single-subject vs
-    subject_verdicts), and validates every entry against the rubric.
-    Returns [(subject-or-None, verdict, confidence, rationale), ...] in
-    declared-subject order. Raises ValueError on any rubric violation.
-    """
+    rating_id: str,
+    rater: dict,
+    verdict: str | None,
+    confidence: str | None,
+    rationale: str | None,
+    subject_verdicts: dict | None,
+) -> None:
+    """THE single validation + score-writing path for write_judgement and revise_judgement: normalize the output_definition, resolve legacy single-subject vs subject_verdicts, validate every entry (ValueError on any rubric violation), then insert per-subject verdict + confidence rows under one rating_id; old rows are never touched."""
     outdef = normalize_output_definition(json.loads(prow["output_definition"]))
     subjects = outdef["subjects"]
     verdict_enum = outdef.get("verdict_enum") or []
@@ -1210,12 +1093,8 @@ def _validated_entries(
                 f"(template declares {subjects})"
             )
         entries = [
-            (
-                s,
-                subject_verdicts[s].get("verdict"),
-                subject_verdicts[s].get("confidence"),
-                subject_verdicts[s].get("rationale"),
-            )
+            (s, *(subject_verdicts[s].get(k)
+                  for k in ("verdict", "confidence", "rationale")))
             for s in subjects
         ]
 
@@ -1231,12 +1110,7 @@ def _validated_entries(
             )
         if rationale_required and not (r or "").strip():
             raise ValueError(f"{label}rubric requires rationale; got empty")
-    return entries
 
-def _insert_score_rows(conn, prow, rating_id: str, entries, rater: dict) -> None:
-    """THE single score-writing path: per-subject verdict + confidence rows
-    under one rating_id. Shared by write_judgement and revise_judgement;
-    identical row shape either way (old rows are never touched)."""
     common = (
         rating_id,
         prow["id"],
@@ -1250,73 +1124,38 @@ def _insert_score_rows(conn, prow, rating_id: str, entries, rater: dict) -> None
         verdict_meta = {"rater": rater}
         if r:
             verdict_meta["rationale"] = r
-        confidence_meta = {"rater": rater}
-        conn.execute(
-            "INSERT INTO score(rating_id, pending_id, template_id, "
-            "  rubric_version, name, data_type, value, metadata, "
-            "  tournament_db_path, match_id, trace_id, pair_key) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-            (*common, f"{prefix}verdict", "CATEGORICAL",
-             v, json.dumps(verdict_meta), *trace),
-        )
-        conn.execute(
-            "INSERT INTO score(rating_id, pending_id, template_id, "
-            "  rubric_version, name, data_type, value, metadata, "
-            "  tournament_db_path, match_id, trace_id, pair_key) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-            (*common, f"{prefix}confidence", "CATEGORICAL",
-             c, json.dumps(confidence_meta), *trace),
-        )
+        for name, value, meta in (("verdict", v, verdict_meta),
+                                  ("confidence", c, {"rater": rater})):
+            conn.execute(
+                "INSERT INTO score(rating_id, pending_id, template_id, "
+                "  rubric_version, name, data_type, value, metadata, "
+                "  tournament_db_path, match_id, trace_id, pair_key) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (*common, f"{prefix}{name}", "CATEGORICAL",
+                 value, json.dumps(meta), *trace),
+            )
 
 def write_judgement(
     *,
     pending_id: int,
-    verdict: Optional[str] = None,
-    confidence: Optional[str] = None,
-    rationale: Optional[str] = None,
+    verdict: str | None = None,
+    confidence: str | None = None,
+    rationale: str | None = None,
     rater: dict,
-    subject_verdicts: Optional[dict] = None,
+    subject_verdicts: dict | None = None,
 ) -> str:
-    """Write Score rows for one judgement, mark the pending row done.
-
-    Returns the rating_id UUID. Validates against the template's
-    (normalized) output_definition. `rater` is `{type, ...identity}`.
-
-    Two call shapes:
-      - Legacy (single-subject templates only): pass verdict/confidence
-        [/rationale]. Metric names stay 'judgement.verdict' /
-        'judgement.confidence' — full backward compatibility.
-      - Subject-aware: pass subject_verdicts, a dict like
-        {'idea': {'verdict': ..., 'confidence': ..., 'rationale': ...},
-         'execution': {...}}. Each subject writes its own pair of score
-        rows named 'judgement.<subject>.verdict' /
-        'judgement.<subject>.confidence' under the SAME rating_id.
-        When the template declares multiple subjects this shape is
-        REQUIRED and every declared subject must be present.
-
-    The pending row still resolves exactly once regardless of shape.
-    """
+    """Write Score rows for one judgement and mark the pending row done; returns the rating_id. ``rater`` is ``{type, ...identity}``. Legacy shape (single-subject templates): verdict/confidence[/rationale] -> 'judgement.verdict' / 'judgement.confidence'. Subject-aware shape: ``subject_verdicts`` {subject: {verdict, confidence, rationale}} -> 'judgement.<subject>.verdict' / '.confidence' under the SAME rating_id; REQUIRED, with every declared subject present, when the template declares several."""
     rating_id = str(uuid.uuid4())
-    with _connect() as conn:
-        prow = conn.execute(_PENDING_ROW_SQL, (pending_id,)).fetchone()
-        if prow is None:
-            raise LookupError(f"pending {pending_id} not found")
-        if conn.execute(
-            "SELECT status FROM pending_judgement WHERE id=?", (pending_id,)
-        ).fetchone()["status"] != "pending":
+    with dbutil.connect() as conn:
+        prow = _pending_row(conn, pending_id)
+        if prow["status"] != "pending":
             raise RuntimeError(f"pending {pending_id} already resolved")
-        entries = _validated_entries(
-            prow,
-            verdict=verdict,
-            confidence=confidence,
-            rationale=rationale,
-            subject_verdicts=subject_verdicts,
-        )
-        _insert_score_rows(conn, prow, rating_id, entries, rater)
+        _write_rating(conn, prow, rating_id, rater,
+                      verdict, confidence, rationale, subject_verdicts)
         cur = conn.execute(
             "UPDATE pending_judgement SET status='done', rating_id=?, "
             "completed_at=? WHERE id=? AND status='pending'",
-            (rating_id, _now(), pending_id),
+            (rating_id, dbutil.now_sql(), pending_id),
         )
         if cur.rowcount != 1:
             raise RuntimeError(f"pending {pending_id} already resolved")
@@ -1331,54 +1170,36 @@ def _revision_chain_rows(conn, pending_id: int) -> list[sqlite3.Row]:
         (pending_id,),
     ).fetchall()
 
-def _effective_rating_id(conn, pending_id: int) -> Optional[str]:
-    """Tip of the revision chain: the original pending.rating_id when no
-    revisions exist, else the new_rating_id of the LAST revision row."""
+def _effective_rating_id(conn, pending_id: int) -> str | None:
+    """Tip of the revision chain: pending.rating_id without revisions, else the LAST revision's new_rating_id."""
     prow = conn.execute(
         "SELECT rating_id FROM pending_judgement WHERE id=?", (pending_id,)
     ).fetchone()
     if prow is None:
         return None
     revisions = _revision_chain_rows(conn, pending_id)
-    if revisions:
-        return revisions[-1]["new_rating_id"]
-    return prow["rating_id"]
+    return revisions[-1]["new_rating_id"] if revisions else prow["rating_id"]
 
-def effective_rating_id(pending_id: int) -> Optional[str]:
-    """The rating_id currently in effect for a pending: follow the revision
-    chain from the original rating to the tip. None for unresolved rows."""
-    with _connect(readonly=True) as conn:
+def effective_rating_id(pending_id: int) -> str | None:
+    """rating_id in effect for a pending (tip of the revision chain); None for unresolved rows."""
+    with dbutil.connect(readonly=True) as conn:
         return _effective_rating_id(conn, pending_id)
 
 def get_revision_chain(pending_id: int) -> list[dict]:
-    """Full rating chain for a pending, original first, tip last.
-
-    Returns [{rating_id, revised_by, reason, created_at}, ...]. The first
-    element is the original rating (revised_by/reason None, created_at is
-    the pending row's completed_at); each later element is one revision.
-    Empty list when the pending row has no rating yet.
-    """
-    with _connect(readonly=True) as conn:
+    """[{rating_id, revised_by, reason, created_at}, ...], original first (revised_by/reason None, created_at = completed_at), tip last; [] when unrated."""
+    with dbutil.connect(readonly=True) as conn:
         prow = conn.execute(
             "SELECT rating_id, completed_at FROM pending_judgement WHERE id=?",
             (pending_id,),
         ).fetchone()
         if prow is None or prow["rating_id"] is None:
             return []
-        chain = [{
-            "rating_id": prow["rating_id"],
-            "revised_by": None,
-            "reason": None,
-            "created_at": prow["completed_at"],
-        }]
-        for rev in _revision_chain_rows(conn, pending_id):
-            chain.append({
-                "rating_id": rev["new_rating_id"],
-                "revised_by": rev["revised_by"],
-                "reason": rev["reason"],
-                "created_at": rev["created_at"],
-            })
-        return chain
+        return [{"rating_id": prow["rating_id"], "revised_by": None,
+                 "reason": None, "created_at": prow["completed_at"]}] + [
+            {"rating_id": rev["new_rating_id"], "revised_by": rev["revised_by"],
+             "reason": rev["reason"], "created_at": rev["created_at"]}
+            for rev in _revision_chain_rows(conn, pending_id)
+        ]
 
 def revise_judgement(
     pending_id: int,
@@ -1387,42 +1208,20 @@ def revise_judgement(
     revised_by: str,
     reason: str,
     rater: dict,
-    verdict: Optional[str] = None,
-    confidence: Optional[str] = None,
-    rationale: Optional[str] = None,
-    subject_verdicts: Optional[dict] = None,
+    verdict: str | None = None,
+    confidence: str | None = None,
+    rationale: str | None = None,
+    subject_verdicts: dict | None = None,
 ) -> str:
-    """Append-only revision of an already-'done' judgement.
-
-    Writes a BRAND-NEW rating (new rating_id + fresh score rows via the
-    exact validation/score-writing path write_judgement uses) against the
-    SAME pending row — which stays 'done', no status churn — plus one
-    judgement_revision row linking previous_rating_id -> the new rating.
-    Old score rows are NEVER touched; the effective verdict becomes the
-    tip of the chain. Downstream outcomes already derived from the old
-    verdict are NOT rewritten (the UI shows an honest note instead).
-
-    Refuses (ValueError) when:
-      - the pending row is not status='done' (only completed judgements
-        can be revised — errors/cancellations are different flows);
-      - previous_rating_id does not match the LATEST effective rating
-        (stale revision: someone revised first — re-read and retry);
-      - reason or revised_by is empty.
-
-    Returns the new rating_id.
-    """
+    """Append-only revision of a 'done' judgement; returns the new rating_id. Writes a NEW rating (same validation/score path as write_judgement) against the SAME pending row, which stays 'done', plus one judgement_revision row previous_rating_id -> new; old score rows and downstream outcomes are never rewritten. ValueError when the row is not status='done', when previous_rating_id is not the LATEST effective rating (stale: re-read and retry), or when reason/revised_by is empty."""
     if not (revised_by or "").strip():
         raise ValueError("revised_by must be non-empty")
     if not (reason or "").strip():
         raise ValueError("revision reason must be non-empty")
     rating_id = str(uuid.uuid4())
-    with _connect() as conn:
-        prow = conn.execute(_PENDING_ROW_SQL, (pending_id,)).fetchone()
-        if prow is None:
-            raise LookupError(f"pending {pending_id} not found")
-        status = conn.execute(
-            "SELECT status FROM pending_judgement WHERE id=?", (pending_id,)
-        ).fetchone()["status"]
+    with dbutil.connect() as conn:
+        prow = _pending_row(conn, pending_id)
+        status = prow["status"]
         if status != "done":
             raise ValueError(
                 f"pending {pending_id} is '{status}', not 'done' — only "
@@ -1435,14 +1234,8 @@ def revise_judgement(
                 f"is not the effective rating {effective!r} for pending "
                 f"{pending_id} — someone revised first; reload and retry"
             )
-        entries = _validated_entries(
-            prow,
-            verdict=verdict,
-            confidence=confidence,
-            rationale=rationale,
-            subject_verdicts=subject_verdicts,
-        )
-        _insert_score_rows(conn, prow, rating_id, entries, rater)
+        _write_rating(conn, prow, rating_id, rater,
+                      verdict, confidence, rationale, subject_verdicts)
         cur = conn.execute(
             "INSERT INTO judgement_revision(pending_id, previous_rating_id, "
             "  new_rating_id, revised_by, reason) "
@@ -1463,10 +1256,7 @@ def revise_judgement(
     return rating_id
 
 def _payload_as_card_pair(payload: dict) -> dict:
-    """Normalize trace_payload to (card_a, card_b) tuples regardless of whether
-    the row was written under the new card-shaped contract or the legacy
-    match-shaped contract.
-    """
+    """(card_a, card_b) from a trace_payload of either the card-shaped or the legacy match-shaped contract."""
     a = payload.get("card_a") or {}
     b = payload.get("card_b") or {}
     if not a or not b:
@@ -1477,73 +1267,135 @@ def _payload_as_card_pair(payload: dict) -> dict:
             a["body_extra"] = synth[:4000]
     return {"a": a, "b": b}
 
-def _build_dspy_lm(cfg: dict) -> "dspy.LM":
+def _cfg(cfg: dict, key: str):
+    return cfg.get(key) or DEFAULT_LLM_CONFIG[key]
+
+def _llm_transport(cfg: dict) -> dict[str, str | None]:
+    """Resolve execution transport without changing queued provider provenance."""
+    provider = _llm_config.canonical_base_url(str(_cfg(cfg, "base_url")))
+    transport = os.environ.get("LLM_TRANSPORT_BASE_URL", "").strip()
+    if transport:
+        asserted_provider = os.environ.get(
+            "LLM_TRANSPORT_PROVIDER_BASE_URL", ""
+        ).strip()
+        asserted_provider = _llm_config.canonical_base_url(asserted_provider)
+        if asserted_provider != provider:
+            raise RuntimeError(
+                "LLM transport provider assertion does not match queued provider"
+            )
+        transport_id = os.environ.get("LLM_TRANSPORT_ID", "").strip()
+        if transport_id != "campaign-llm-relay-v1":
+            raise RuntimeError("LLM transport identity is not allowlisted")
+        if asserted_provider != _llm_config.hjkl_base_url():
+            raise RuntimeError(
+                "campaign LLM relay provider does not match its fixed upstream"
+            )
+        parsed = urlsplit(transport)
+        try:
+            port = parsed.port
+        except ValueError as exc:
+            raise RuntimeError("LLM relay transport URL is malformed") from exc
+        if (
+            parsed.scheme != "http"
+            or parsed.hostname != "127.0.0.1"
+            or parsed.username is not None
+            or parsed.password is not None
+            or port is None
+            or not 1 <= port <= 65535
+            or parsed.path != "/v1"
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise RuntimeError(
+                "campaign LLM relay transport must be exact loopback http://127.0.0.1:PORT/v1"
+            )
+        api_key_env = None
+    else:
+        transport = provider
+        transport_id = "direct-v1"
+        api_key_env = _llm_config.api_key_env_for_base(provider)
+        persisted_key_env = str(cfg.get("api_key_env") or "")
+        if persisted_key_env and persisted_key_env != (api_key_env or ""):
+            raise RuntimeError("queued LLM credential origin does not match provider")
+        try:
+            _llm_config.allowed_base_url(provider)
+        except ValueError as exc:
+            raise RuntimeError("queued LLM provider is not allowlisted") from exc
+    contract = {
+        "schema_version": 1,
+        "transport_id": transport_id,
+        "transport_base_url": transport,
+        "provider_base_url": provider,
+    }
+    digest = hashlib.sha256(
+        json.dumps(contract, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    return {
+        "base_url": transport,
+        "api_key_env": api_key_env,
+        "transport_id": transport_id,
+        "contract_sha256": digest,
+        "provider_base_url": provider,
+    }
+
+def _build_dspy_lm(cfg: dict, transport: dict[str, str | None]):
     """Build a DSPy LM client from a rater_config row."""
     import dspy as _dspy
-    model = cfg.get("model") or DEFAULT_LLM_CONFIG["model"]
-    base_url = (cfg.get("base_url") or DEFAULT_LLM_CONFIG["base_url"]).rstrip("/")
-    api_key_env = cfg.get("api_key_env") or DEFAULT_LLM_CONFIG["api_key_env"]
-    api_key = os.environ.get(api_key_env, "") or "none"
-    temperature = float(cfg.get("temperature", DEFAULT_LLM_CONFIG["temperature"]))
-    timeout = float(cfg.get("timeout_seconds", DEFAULT_LLM_CONFIG["timeout_seconds"]))
-    num_retries = int(cfg.get("num_retries", DEFAULT_LLM_CONFIG["num_retries"]))
+
+    api_key_env = transport["api_key_env"]
     return _dspy.LM(
-        model=f"openai/{model}",
-        api_base=f"{base_url}",
-        api_key=api_key,
-        temperature=temperature,
-        timeout=timeout,
-        num_retries=num_retries,
+        model=f"openai/{_cfg(cfg, 'model')}",
+        api_base=transport["base_url"],
+        api_key=(os.environ.get(api_key_env, "") if api_key_env else "") or "none",
+        temperature=float(cfg.get("temperature", DEFAULT_LLM_CONFIG["temperature"])),
+        timeout=float(cfg.get("timeout_seconds", DEFAULT_LLM_CONFIG["timeout_seconds"])),
+        num_retries=int(cfg.get("num_retries", DEFAULT_LLM_CONFIG["num_retries"])),
     )
 
-def run_llm_judge_for_pending(pending_id: int) -> Optional[str]:
+def run_llm_judge_for_pending(pending_id: int) -> str | None:
     """Drain one pending LLM-judge row via the DSPy MatchJudge module."""
     import dspy as _dspy
+
     from bin.judges.match_judge import MatchJudge
 
-    pending = [p for p in list_pending(rater_type="llm", limit=1000)
-               if p["id"] == pending_id]
-    if not pending:
+    p = next((p for p in list_pending(rater_type="llm", limit=1000)
+              if p["id"] == pending_id), None)
+    if p is None:
         return None
-    p = pending[0]
-    if p["rater_type"] != "llm":
-        raise ValueError(f"pending {pending_id} is rater_type {p['rater_type']}, not llm")
-
     cfg = p["rater_config"]
     cards = _payload_as_card_pair(p["trace_payload"])
-
-    settings_lm = getattr(_dspy.settings, "lm", None)
-    row_lm = settings_lm or _build_dspy_lm(cfg)
+    transport = _llm_transport(cfg)
+    # The queued config is authoritative. Resolve once, build exactly that LM,
+    # and never substitute ambient DSPy state with unrelated provenance.
+    row_lm = _build_dspy_lm(cfg, transport)
 
     try:
         with _dspy.context(lm=row_lm):
             judge = MatchJudge(prompt_name=p["judge_prompt_name"] or DEFAULT_JUDGE_PROMPT_NAME)
-            result = judge(
-                card_a_title=cards["a"].get("title", "(no title)"),
-                card_a_body=cards["a"].get("body", "(empty)"),
-                card_a_source_ref=cards["a"].get("source_ref", ""),
-                card_b_title=cards["b"].get("title", "(no title)"),
-                card_b_body=cards["b"].get("body", "(empty)"),
-                card_b_source_ref=cards["b"].get("source_ref", ""),
-            )
+            result = judge(**{
+                f"card_{side}_{field}": cards[side].get(field, default)
+                for side in ("a", "b")
+                for field, default in (("title", "(no title)"), ("body", "(empty)"),
+                                       ("source_ref", ""))
+            })
         rating_id = write_judgement(
             pending_id=pending_id,
             verdict=result.verdict,
             confidence=result.confidence,
             rationale=result.rationale,
-            rater={
-                "type": "llm",
-                "model": cfg.get("model") or DEFAULT_LLM_CONFIG["model"],
-                "base_url": cfg.get("base_url") or DEFAULT_LLM_CONFIG["base_url"],
-            },
+            rater={"type": "llm", "model": _cfg(cfg, "model"),
+                   "base_url": _cfg(cfg, "base_url"),
+                   "transport_id": transport["transport_id"],
+                   "transport_base_url": transport["base_url"],
+                   "transport_contract_sha256": transport["contract_sha256"]},
         )
         return rating_id
     except Exception as e:
-        with _connect() as conn:
+        with dbutil.connect() as conn:
             conn.execute(
                 "UPDATE pending_judgement SET status='error', "
                 "error_message=?, completed_at=? WHERE id=? AND status='pending'",
-                (f"{type(e).__name__}: {e}"[:500], _now(), pending_id),
+                (f"{type(e).__name__}: {e}"[:500], dbutil.now_sql(), pending_id),
             )
             conn.commit()
         raise
@@ -1565,35 +1417,17 @@ def drain_llm_queue(limit: int = 50) -> dict:
     return results
 
 def _export_trace(row) -> tuple[dict, Any, Any]:
-    """The display payload and the two judged contents for one export line.
-
-    The snapshot taken at enqueue time is authoritative: the export must
-    reproduce what the rater actually judged, and a work-order pair's
-    `tournament_db_path` is a `domain:<id>` handle that no re-read can
-    resolve. Falls back to the stored payload, then to the tournament DB,
-    for rows written before snapshots existed.
-    """
+    """Display payload and the two judged contents for one export line. The enqueue-time snapshot is authoritative (a work-order pair's ``tournament_db_path`` is a ``domain:<id>`` handle no re-read resolves); falls back to the stored payload, then the tournament DB."""
     try:
         payload = json.loads(row["trace_payload"] or "{}")
     except (TypeError, json.JSONDecodeError, IndexError, KeyError):
         payload = {}
     if not payload:
         payload = _trace_payload(row["tournament_db_path"], row["match_id"]) or {}
-    side_a = row["content_a"]
-    side_b = row["content_b"]
-    if side_a is None:
-        side_a = _side_snapshot(payload.get("card_a"), payload.get("input_a"))
-    if side_b is None:
-        side_b = _side_snapshot(payload.get("card_b"), payload.get("input_b"))
-    return payload, side_a, side_b
+    return payload, *_sides(payload, (row["content_a"], row["content_b"]))
 
-def export_jsonl(rubric: str, rater_type: Optional[str] = None) -> list[dict]:
-    """Join score rows back into per-judgement JSONL records.
-
-    Two Score rows per judgement (verdict + confidence) collapse into one
-    output line via rating_id. Includes the rubric instructions and the
-    trace payload so the line is self-contained as training data.
-    """
+def export_jsonl(rubric: str, rater_type: str | None = None) -> list[dict]:
+    """One JSONL record per rating_id (verdict + confidence rows collapsed), with rubric instructions and trace payload so each line is self-contained training data."""
     sql_filter = "WHERE t.name=?"
     params: list[Any] = [rubric]
     if rater_type is not None:
@@ -1621,7 +1455,7 @@ def export_jsonl(rubric: str, rater_type: Optional[str] = None) -> list[dict]:
     ORDER BY s_v.created_at ASC
     """
     out: list[dict] = []
-    with _connect(readonly=True) as conn:
+    with dbutil.connect(readonly=True) as conn:
         rows = conn.execute(sql, tuple(params)).fetchall()
     for r in rows:
         verdict_meta = json.loads(r["verdict_meta"])
@@ -1656,7 +1490,7 @@ def export_jsonl(rubric: str, rater_type: Optional[str] = None) -> list[dict]:
 
 def _cmd_init(args):
     init_db()
-    print(f"initialized {DB_PATH}")
+    print(f"initialized {dbutil.db_path()}")
 
 def _cmd_list_pending(args):
     rows = list_pending(rater_type=args.rater_type, limit=args.limit)
@@ -1670,8 +1504,7 @@ def _cmd_list_pending(args):
     print(f"{len(rows)} pending")
 
 def _cmd_run_llm(args):
-    res = drain_llm_queue(limit=args.limit)
-    print(json.dumps(res, indent=2))
+    print(json.dumps(drain_llm_queue(limit=args.limit), indent=2))
 
 def _cmd_enqueue(args):
     pids = enqueue_for_match(
@@ -1686,9 +1519,6 @@ def _cmd_export(args):
         print(json.dumps(rec))
 
 def _cmd_revise(args):
-    subject_verdicts = (
-        json.loads(args.subject_verdicts) if args.subject_verdicts else None
-    )
     new_rating_id = revise_judgement(
         args.pending_id,
         previous_rating_id=args.previous_rating_id,
@@ -1698,7 +1528,8 @@ def _cmd_revise(args):
         verdict=args.verdict,
         confidence=args.confidence,
         rationale=args.rationale,
-        subject_verdicts=subject_verdicts,
+        subject_verdicts=(json.loads(args.subject_verdicts)
+                          if args.subject_verdicts else None),
     )
     print(json.dumps({
         "pending_id": args.pending_id,
@@ -1707,8 +1538,7 @@ def _cmd_revise(args):
     }))
 
 def _cmd_seed_demo(args):
-    """Walk every tournament DB in DATA_HOME and enqueue every concluded
-    match. Useful for demoing the comparison view without hand-rolling."""
+    """Enqueue every concluded match of every tournament DB in DATA_HOME."""
     init_db()
     home = Path(args.root or "/tmp")
     total = 0
@@ -1725,60 +1555,43 @@ def _cmd_seed_demo(args):
         except Exception:
             continue
         for (mid,) in ids:
-            n = enqueue_for_match(
-                tournament_db_path=str(db_path), match_id=mid,
-            )
-            total += len(n)
+            total += len(enqueue_for_match(tournament_db_path=str(db_path), match_id=mid))
     print(f"enqueued {total} pending row(s) across tournament DBs in {home}")
 
+_CLI = (
+    ("init", _cmd_init, ()),
+    ("list-pending", _cmd_list_pending, (
+        ("--rater-type", {"choices": ["llm", "human", "agent", "programmatic"]}),
+        ("--limit", {"type": int, "default": 50}),
+    )),
+    ("run-llm", _cmd_run_llm, (("--limit", {"type": int, "default": 50}),)),
+    ("enqueue", _cmd_enqueue, (
+        ("--tournament-db", {"required": True}),
+        ("--match-id", {"type": int, "required": True}),
+        ("--template", {"default": DEFAULT_TEMPLATE_NAME}),
+    )),
+    ("export", _cmd_export, (
+        ("--rubric", {"default": DEFAULT_TEMPLATE_NAME}),
+        ("--rater-type", {}),
+    )),
+    ("revise", _cmd_revise, (
+        ("--pending-id", {"type": int, "required": True}),
+        ("--previous-rating-id", {"required": True}),
+        ("--revised-by", {"required": True}),
+        ("--reason", {"required": True}),
+        ("--verdict", {}),
+        ("--confidence", {}),
+        ("--rationale", {}),
+        ("--subject-verdicts",
+         {"help": "JSON {subject: {verdict, confidence[, rationale]}}"}),
+    ), "append-only revision of a done judgement (new rating + chain row)"),
+    ("seed-demo", _cmd_seed_demo, (("--root", {"default": "/tmp"}),),
+     "enqueue all concluded matches from /tmp/*.db"),
+)
+
 def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    sub = p.add_subparsers(dest="cmd", required=True)
-
-    sp = sub.add_parser("init"); sp.set_defaults(func=_cmd_init)
-
-    sp = sub.add_parser("list-pending")
-    sp.add_argument("--rater-type", choices=["llm", "human", "agent", "programmatic"])
-    sp.add_argument("--limit", type=int, default=50)
-    sp.set_defaults(func=_cmd_list_pending)
-
-    sp = sub.add_parser("run-llm")
-    sp.add_argument("--limit", type=int, default=50)
-    sp.set_defaults(func=_cmd_run_llm)
-
-    sp = sub.add_parser("enqueue")
-    sp.add_argument("--tournament-db", required=True)
-    sp.add_argument("--match-id", type=int, required=True)
-    sp.add_argument("--template", default=DEFAULT_TEMPLATE_NAME)
-    sp.set_defaults(func=_cmd_enqueue)
-
-    sp = sub.add_parser("export")
-    sp.add_argument("--rubric", default=DEFAULT_TEMPLATE_NAME)
-    sp.add_argument("--rater-type")
-    sp.set_defaults(func=_cmd_export)
-
-    sp = sub.add_parser(
-        "revise",
-        help="append-only revision of a done judgement (new rating + chain row)",
-    )
-    sp.add_argument("--pending-id", type=int, required=True)
-    sp.add_argument("--previous-rating-id", required=True)
-    sp.add_argument("--revised-by", required=True)
-    sp.add_argument("--reason", required=True)
-    sp.add_argument("--verdict")
-    sp.add_argument("--confidence")
-    sp.add_argument("--rationale")
-    sp.add_argument("--subject-verdicts",
-                    help="JSON {subject: {verdict, confidence[, rationale]}}")
-    sp.set_defaults(func=_cmd_revise)
-
-    sp = sub.add_parser("seed-demo",
-                        help="enqueue all concluded matches from /tmp/*.db")
-    sp.add_argument("--root", default="/tmp")
-    sp.set_defaults(func=_cmd_seed_demo)
-
-    args = p.parse_args()
-    args.func(args)
+    args = subcommands(__doc__, [(name, *rest) for name, _func, *rest in _CLI]).parse_args()
+    {name: func for name, func, *_ in _CLI}[args.cmd](args)
 
 if __name__ == "__main__":
     main()

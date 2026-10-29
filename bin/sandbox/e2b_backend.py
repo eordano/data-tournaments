@@ -1,45 +1,34 @@
-"""E2B sandbox backend — managed Firecracker microVMs (pilot substrate).
-
-Chosen per docs/research/sandbox-execution-options-2026.md as the managed
-fallback/pilot: real deny-all + domain-allowlist egress, workload identity,
-pause/fork, Apache-2.0 infra. This backend is deliberately THIN: it maps a
-SandboxRunRequest onto an E2B sandbox pinned to the profile's base commit
-and returns the typed result.
-
-Gating: requires the ``e2b_code_interpreter`` (or ``e2b``) package AND
-E2B_API_KEY in the environment. Absent either, get_backend('e2b') raises a
-clear RuntimeError — a weaker substrate is never silently substituted.
-
-Egress mapping: profile.egress.deny_all -> E2B internet access disabled;
-allow_domains -> E2B allowed-domains list. Secrets: only exposure='env'
-SecretRefs are resolved (from the worker's environment, per-step) and
-injected as env vars; 'egress-proxy' exposure requires the self-hosted
-proxy (microvm runner) and raises here rather than degrade.
+"""E2B backend: managed Firecracker microVMs
+(docs/research/sandbox-execution-options-2026.md pilot). Needs the
+``e2b_code_interpreter`` (or ``e2b``) package AND E2B_API_KEY, else get_backend('e2b')
+raises RuntimeError (never a weaker substrate). egress.deny_all -> internet off,
+allow_domains -> allowed-domains list; only exposure='env' secrets resolve (worker env,
+per-step), 'egress-proxy' raises.
 """
 from __future__ import annotations
 
 import os
 import shlex
-from datetime import datetime, timezone
 
+from bin.dbutil import now_iso
 from bin.sandbox.backend import (
     CommandResult,
     SandboxBackend,
     SandboxRunRequest,
     SandboxRunResult,
+    clone_url,
+    env_secrets,
+    require_env_exposure,
 )
 
 _OUTPUT_TAIL = 4000
-
-def _now() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 class E2BSandboxBackend(SandboxBackend):
     name = "e2b"
 
     def __init__(self, sandbox_factory=None):
-        """``sandbox_factory`` is injectable for tests; production resolves
-        the real E2B SDK lazily and validates credentials."""
+        """``sandbox_factory`` is injectable for tests; production resolves the SDK lazily and
+        validates credentials."""
         if sandbox_factory is not None:
             self._factory = sandbox_factory
             return
@@ -62,32 +51,15 @@ class E2BSandboxBackend(SandboxBackend):
 
     def run(self, request: SandboxRunRequest) -> SandboxRunResult:
         profile = request.profile
-        for secret in profile.secrets:
-            if secret.exposure != "env":
-                raise RuntimeError(
-                    f"secret {secret.ref} requires exposure="
-                    f"{secret.exposure!r}, which needs the self-hosted "
-                    "egress proxy (microvm backend); refusing to degrade"
-                )
-
-        envs = {}
-        for secret in profile.secrets:
-            env_name = secret.ref.rsplit("/", 1)[-1].upper().replace("-", "_")
-            value = os.environ.get(env_name)
-            if value is None:
-                raise RuntimeError(
-                    f"secret {secret.ref}: {env_name} not present in the "
-                    "worker environment at run time"
-                )
-            envs[env_name] = value
-
+        require_env_exposure(profile)
+        envs = env_secrets(profile)
         kwargs: dict = {"envs": envs} if envs else {}
         if profile.egress.deny_all:
             kwargs["allow_internet_access"] = False
         elif profile.egress.allow_domains:
             kwargs["allowed_domains"] = list(profile.egress.allow_domains)
 
-        started = _now()
+        started = now_iso()
         results: list[CommandResult] = []
         error = ""
         try:
@@ -97,11 +69,8 @@ class E2BSandboxBackend(SandboxBackend):
                 workdir = "/workspace"
                 setup = []
                 if profile.repo and profile.base_commit:
-                    url = profile.repo
-                    if url.startswith("github.com:"):
-                        url = "https://github.com/" + url.split(":", 1)[1]
                     setup = [
-                        f"git clone --quiet {shlex.quote(url)} {workdir}",
+                        f"git clone --quiet {shlex.quote(clone_url(profile.repo))} {workdir}",
                         f"git -C {workdir} checkout --quiet "
                         f"{shlex.quote(profile.base_commit)}",
                     ]
@@ -122,16 +91,4 @@ class E2BSandboxBackend(SandboxBackend):
                         break
         except Exception as e:
             error = error or f"{type(e).__name__}: {e}"
-
-        return SandboxRunResult(
-            backend=self.name,
-            profile_digest=profile.digest,
-            workorder_id=request.workorder_id,
-            pack_digest=request.pack_digest,
-            started_at=started,
-            finished_at=_now(),
-            commands=tuple(results),
-            artifacts={},
-            ok=(not error) and all(r.exit_code == 0 for r in results),
-            error=error,
-        )
+        return self._result(request, started, now_iso(), results, error)

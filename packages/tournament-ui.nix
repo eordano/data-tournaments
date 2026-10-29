@@ -9,11 +9,21 @@
 let
   pname = "tournament-ui";
   version = "0.1.0";
-  src = ../ui;
+  src = lib.fileset.toSource {
+    root = ../ui;
+    fileset = lib.fileset.unions [
+      ../ui/mix.exs
+      ../ui/mix.lock
+      ../ui/config
+      ../ui/lib
+      ../ui/assets
+      ../ui/priv
+    ];
+  };
 
   mixDepsHashes = {
-    "x86_64-linux" = "sha256-rquHFeOgwbL7ikZXOBOdiTcM0E5iYLCb4fjMZMjyH7E=";
-    "aarch64-darwin" = "sha256-rquHFeOgwbL7ikZXOBOdiTcM0E5iYLCb4fjMZMjyH7E=";
+    "x86_64-linux" = "sha256-UoLrIc+d/jPug5dtDO2fUKagrON1zx6J8QfRB1jJikc=";
+    "aarch64-darwin" = "sha256-UoLrIc+d/jPug5dtDO2fUKagrON1zx6J8QfRB1jJikc=";
   };
 
   mixFodDeps = beamPackages.fetchMixDeps {
@@ -58,8 +68,10 @@ beamPackages.mixRelease {
     EOF
   '';
 
-  preBuild = ''
+  buildPhase = ''
+    runHook preBuild
     mix do compile --no-deps-check + assets.deploy
+    runHook postBuild
   '';
 
   removeCookie = true;

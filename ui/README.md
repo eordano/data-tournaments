@@ -16,3 +16,15 @@ Ready to run in production? Please [check our deployment guides](https://hexdocs
 * Docs: https://hexdocs.pm/phoenix
 * Forum: https://elixirforum.com/c/phoenix-forum
 * Source: https://github.com/phoenixframework/phoenix
+
+## Local UI with mock login
+
+Run `DT_MOCK_OIDC=1 PORT=4174 mix phx.server` from `ui/`, then open
+http://localhost:4174/campaigns. Login automatically uses **Mock developer
+(local preview)** and exercises the normal code flow, PKCE, signed ID token,
+and encrypted session. No real identity-provider account or secret is needed.
+Use a separate `DATA_TOURNAMENTS_HOME` for preview data.
+
+Mock mode binds only to loopback even if `PHX_LISTEN_ALL` is set. Its provider
+is compiled only in development/test; production releases retain real OIDC.
+Restart the dev server after changing `DT_MOCK_OIDC`.

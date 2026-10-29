@@ -1,52 +1,29 @@
 # data-tournaments
 
-Single-elimination tournaments where each match is a sandboxed LLM agent that
-compares two inputs, **picks a winner**, and submits a synthesis. The chosen
-artifact (winner content or synthesis) feeds the next round; rounds continue
-until one guideline remains.
-
-Tracing, dataset versioning, and LLM-as-judge scoring all run through
-[Langfuse](https://langfuse.com) — every match becomes a trace, every round
-becomes a dataset run, and three evaluators score each conclusion.
+Single-elimination tournaments where each match is a sandboxed LLM agent that compares two inputs, picks a winner, and submits a synthesis. The chosen artifact (winner content or synthesis) feeds the next round until one guideline remains. Tracing, dataset versioning, and LLM-as-judge scoring run through [Langfuse](https://langfuse.com): every match is a trace, every round a dataset run, and three evaluators score each conclusion.
 
 ## Layout
 
-```
-bin/                 Shell + Python harnesses (no build step)
-  _env.sh            Sourced prelude: DATA_HOME, BIN_DIR
-  hermes-harness.sh  Hermes-backed harness (read_file + pick_winner MCP tools)
-  hermes_mcp_server.py  Stdio MCP server: read_file + pick_winner, traces to Langfuse
-  run-tournament.py  Orchestrator: config.json → rounds → matches → Langfuse experiments
-  setup-hermes-slots.sh  One-time: registers N Hermes MCP slots
-  with_lock.py       fcntl.flock helper (re-execs under a lock)
-configs/             Example tournament config JSONs
-  sweeps/            Example SweepSpec JSONs (bugsweep, perfsweep, featuresweep, slopsweep)
-flake.nix            Pins langfuse + httpx via python3.withPackages
-ui/                  Phoenix LiveView workflow (domains, review, results, prompt tuning, direct brackets)
-```
+- `bin/` shell + Python harnesses (no build step): `_env.sh` sourced prelude (DATA_HOME, BIN_DIR); `hermes-harness.sh` Hermes-backed harness (read_file + pick_winner MCP tools); `hermes_mcp_server.py` stdio MCP server (read_file + pick_winner, traces to Langfuse); `run-tournament.py` orchestrator (config.json → rounds → matches → Langfuse experiments); `setup-hermes-slots.sh` one-time registration of N Hermes MCP slots; `with_lock.py` fcntl.flock helper (re-execs under a lock)
+- `configs/` example tournament config JSONs; `configs/sweeps/` example SweepSpec JSONs (bugsweep, perfsweep, featuresweep, slopsweep)
+- `flake.nix` pins langfuse + httpx via python3.withPackages
+- `ui/` Phoenix LiveView workflow (domains, review, results, prompt tuning)
+- `docs/` design notes, runbooks and showcases. Operator run reports, recorded agent sessions and deployment-specific configuration (host manifests, adapter distribution) stay in the operator's private tree and are not part of this repository; docs that cite them say so.
 
 ## Sweeps
 
-A **sweep** is a campaign whose review process is declared as data: a
-versioned [SweepSpec](docs/design/sweeps.md) (kind, corpus adapters, lens
-panel, round structure, validation mode, publish gate) frozen onto the
-campaign row at creation. Four kinds ship: `bugsweep` (RED/GREEN
-validation), `perfsweep` (quantitative perf budgets), `featuresweep`
-(foundry `story.md` corpus, spec-honesty lenses), and `slopsweep`
-(hot-or-slop judging over generated artifacts). Review rounds are
-first-class and enforced: one open round at a time, a hard `rounds.max`
-cap, required per-lens batching before a round closes, and a computed
-convergence outcome — the machinery that keeps reviews from running 11
-serial rounds. See `configs/sweeps/` for working examples — their corpus
-paths are placeholders (`/tmp/data-tournaments/uploads/...`,
-`/path/to/your/checkout/...`), so point each `config.path` / `config.root`
-at your own local checkout or upload before running a sweep — and
-`bin/campaigns.py` (`open-round` / `close-round` / `dispose-finding` /
-`metrics` / `export-corpus` / `validate-spec` / `get-spec`) for the CLI.
-Specs can also be composed visually at `/designer` — a node-graph editor
-(corpus → intake → lens/human panel → rounds → validation → publish)
-whose graph compiles to the SweepSpec, validates through the real
-pydantic model, and creates the campaign in one click.
+A sweep is a campaign whose review process is declared as data: a versioned [SweepSpec](docs/design/sweeps.md) (kind, corpus adapters, lens panel, round structure, validation mode, publish gate) frozen onto the campaign row at creation. Kinds: `bugsweep` (RED/GREEN validation), `perfsweep` (quantitative perf budgets), `featuresweep` (foundry `story.md` corpus, spec-honesty lenses), `slopsweep` (hot-or-slop judging over generated artifacts). Review rounds are enforced: one open round at a time, a hard `rounds.max` cap, required per-lens batching before a round closes, and a computed convergence outcome. The `configs/sweeps/` examples use placeholder corpus paths (`/tmp/data-tournaments/uploads/...`, `/path/to/your/checkout/...`); point each `config.path` / `config.root` at your own checkout or upload before running. CLI: `bin/campaigns.py` (`open-round` / `close-round` / `dispose-finding` / `metrics` / `export-corpus` / `validate-spec` / `get-spec`). `/designer` is a node-graph editor (corpus → intake → lens/human panel → rounds → validation → publish) whose graph compiles to the SweepSpec, validates through the real pydantic model, and creates the campaign in one click.
+
+Ranked work continues into the durable campaign scheduler, `python -m bin.campaign_loop`. It stores pinned lane contracts, ordered gate runs, fresh review cohorts, validation stamps, union gates, ship approval, assignments, comments, presence, and notifications in the fabric database; the control room is `/campaigns/:name`. The browser presents one primary next action across the loop: start a lane, record ordered gate evidence, submit independent and synthesis evaluations, validate a fresh lane, assemble and gate the union, approve, ship. Gate commands in a lane contract are instructions: the operator runs them in the pinned worktree and pastes explicit evidence; the UI never claims prose commands ran. An evaluation can carry a Langfuse trace ID, which review history links to the configured Langfuse instance.
+
+To inspect the loop without production logs, click Load representative replay on `/campaigns`, or:
+
+```bash
+python -m bin.campaign_loop replay
+DT_OPERATOR=operator python -m bin.campaign_loop notifications --status unread
+```
+
+The seed is labeled representative; unavailable lane names, commit pins, and per-lane timings stay unknown. Bootstrap an owner by running the UI with an explicit `DT_OPERATOR` (e.g. `DT_OPERATOR=operator mix phx.server` from `ui/`). The owner creates expiring access codes in the control room; redeeming one creates a signed campaign-scoped browser session, and the ledger stores only the token digest. Query parameters cannot select a principal. CLI mutations and human finding dispositions fail closed without an authoritative identity; they never write as an anonymous operator.
 
 ## Environment
 
@@ -70,14 +47,7 @@ pydantic model, and creates the campaign in one click.
 | `OPTIMIZER_MIN_VALIDATION` / `OPTIMIZER_MIN_HOLDOUT` | `2` / `2` | Minimum eval-split sizes; below them the optimizer retains the production seed without spending LM budget |
 | `TOURNAMENT_HERMES_CMD` | `nix run ~/projects/sandboxed-agents#hermes --` | argv prefix used to launch the Hermes agent. Override if your hermes install lives elsewhere (e.g. `TOURNAMENT_HERMES_CMD="hermes"`). |
 
-The full variable reference (model-role selection, provider precedence,
-context budget) lives in the `bin/llm_config.py` module docstring — the
-single source of truth all runtime code reads through.
-
-If the Langfuse env vars are unset, the orchestrator and MCP server still run
-end-to-end — just without traces, dataset runs, or judge scores. The LLM-judge
-evaluator additionally needs whatever API key is named in `judge.api_key_env`
-(see "Tournament config" below).
+The full variable reference (model-role selection, provider precedence, context budget) is the `bin/llm_config.py` module docstring, which all runtime code reads through. Without the Langfuse vars the orchestrator and MCP server still run end-to-end, only without traces, dataset runs, or judge scores. The LLM-judge evaluator also needs the API key named in `judge.api_key_env` (see Tournament config).
 
 ## One-time setup
 
@@ -89,9 +59,7 @@ nix develop                              # drops into a python+langfuse shell
 cd ui && mix deps.get                    # only if you want the UI
 ```
 
-Re-run `./bin/setup-hermes-slots.sh N` whenever `flake.nix` changes the pinned
-langfuse version — the slot's `command:` field needs to point at the new
-store path.
+Re-run `./bin/setup-hermes-slots.sh N` whenever `flake.nix` changes the pinned langfuse version: the slot's `command:` field must point at the new store path.
 
 ## Run a tournament from the CLI
 
@@ -102,9 +70,7 @@ nix develop -c ./bin/run-tournament.py configs/actions-hermes.json --fresh    # 
 nix run . -- configs/actions-hermes.json
 ```
 
-Streams progress to stdout; the final winning markdown is printed at the end.
-Each round prints its Langfuse dataset/run name so you can jump straight to
-the trace UI to see per-match scores.
+Progress streams to stdout; the final winning markdown prints last. Each round prints its Langfuse dataset/run name for jumping to per-match scores in the trace UI.
 
 ## Run the UI
 
@@ -115,40 +81,23 @@ cd ui && nix shell nixpkgs#elixir nixpkgs#erlang -c mix phx.server
 
 The primary workflow starts at `/`:
 
-1. **Start** — choose one evaluation lens.
-2. **Domains** — configure the source, generate candidate pairs, and see lifecycle progress.
-3. **Review** — submit human verdicts, optionally scoped to one domain.
-4. **Results** — compare candidates, source references, human verdicts, and the model panel by match.
-5. **Prompts** — inspect versions and improve the rubric from reviewed examples.
+1. Start: choose one evaluation lens.
+2. Domains: configure the source, generate candidate pairs, see lifecycle progress.
+3. Review: submit human verdicts, optionally scoped to one domain.
+4. Results: compare candidates, source references, human verdicts, and the model panel by match.
+5. Prompts: inspect versions and improve the rubric from reviewed examples.
 
-Start separates two cases:
+Start separates two cases: Generate from a corpus (choose one lens: correctness, security, maintainability, tests/observability, conventions, or custom; generate focused candidates; judge every pair with that domain's brief) and Compare prepared artifacts (send existing files/documents directly into a bracket with one match prompt).
 
-- **Generate from a corpus** — choose one evaluation lens (correctness, security,
-  maintainability, tests/observability, conventions, or custom), generate
-  focused candidates, then judge every pair with that domain's brief.
-- **Compare prepared artifacts** — send existing files/documents directly
-  into a bracket with one match prompt.
+Keep unlike evaluation categories in separate domains so pairwise verdicts stay meaningful and both human and LLM raters use the matching domain-specific judge prompt. Code-domain globs may be comma-separated and recursive; dependency, cache, vendor, and build directories are skipped by default. After seven human verdicts in a domain, Improve rubric creates a prompt candidate trained only on that category's decisions.
 
-Keep unlike evaluation categories in separate domains. This makes pairwise
-verdicts meaningful and ensures both human and LLM raters use the matching
-domain-specific judge prompt.
-
-Code-domain globs may be comma-separated and recursive; dependency, cache,
-vendor, and build directories are skipped by default. After seven human
-verdicts in a domain, use **Improve rubric** to create a prompt candidate trained
-only on that category's decisions.
-
-`/brackets` is the advanced direct-artifact workflow for inputs that are
-already comparable. `/inspect` is a raw, read-only diagnostic surface; use
-Results for reviewer-facing outcome analysis.
+`/inspect` is a raw, read-only diagnostic surface; use Results for reviewer-facing outcome analysis.
 
 ## Reverse proxy: one origin for app + Langfuse REST
 
 ### Local-only (Caddy, no public exposure)
 
-`infra/Caddyfile` puts Caddy in front of Phoenix and proxies the Langfuse
-REST API; a single tunnel can expose both, but pure local dev needs no
-tunnel:
+`infra/Caddyfile` puts Caddy in front of Phoenix and proxies the Langfuse REST API; a single tunnel can expose both, but local dev needs no tunnel:
 
 ```bash
 # terminal 1 — Phoenix
@@ -160,8 +109,6 @@ nix develop --command caddy run --config infra/Caddyfile --adapter caddyfile
 # → http://localhost:8080/lf/api/*   — Langfuse REST (path-stripped)
 ```
 
-Configurable via env (defaults shown):
-
 | var | default | what |
 |---|---|---|
 | `PROXY_LISTEN` | `:8080` | Caddy bind address |
@@ -170,16 +117,9 @@ Configurable via env (defaults shown):
 
 ### Public URL via colmena fleet (preferred when you have one)
 
-To reach the dev server from outside this Mac at e.g.
-`https://tournaments.example.com`, add an nginx vhost on the colmena host
-that already terminates TLS for `*.example.com` (in this fleet:
-`your-colmena-host`), with the proxyPass upstream pointed at the Mac's
-tailnet IP. `infra/colmena/tournaments.nix` is a staging copy of the
-colmena module (or inline the vhost block into `services/default.nix`
-for a smaller diff).
+To reach the dev server from outside this Mac at e.g. `https://tournaments.example.com`, add an nginx vhost on the colmena host that already terminates TLS for `*.example.com` (in this fleet: `your-colmena-host`), with proxyPass pointed at the Mac's tailnet IP. `infra/colmena/tournaments.nix` is a staging copy of the colmena module (or inline the vhost block into `services/default.nix` for a smaller diff). Tailnet ACLs gate access.
 
-On the Mac side, run Phoenix with `PHX_LISTEN_ALL=1` so it binds
-`0.0.0.0:4000` instead of loopback only:
+On the Mac, run Phoenix with `PHX_LISTEN_ALL=1` so it binds `0.0.0.0:4000` instead of loopback:
 
 ```bash
 nix develop --command bash -c '
@@ -187,8 +127,6 @@ nix develop --command bash -c '
   cd ui && PORT=4000 PHX_LISTEN_ALL=1 mix phx.server
 '
 ```
-
-Tailnet ACLs gate access.
 
 ## Tournament config
 
@@ -219,21 +157,11 @@ The `configs/*.json` shape (defaults shown):
 }
 ```
 
-`advance` — what gets passed to the next round:
-- `"synthesis"` (default) — the agent's synthesis markdown advances. Closest to
-  the pre-Langfuse behavior; the synthesis already references the winner.
-- `"winner"` — the chosen input's raw content advances verbatim. Stricter
-  elimination: low-quality syntheses can't survive past the round they're in.
-
-Both modes record the full synthesis + `winner_id` + reasoning into the trace
-and the SQLite cache; only the next-round payload differs.
+`advance` selects the next-round payload: `"synthesis"` (default) advances the agent's synthesis markdown (closest to the pre-Langfuse behavior; the synthesis already references the winner); `"winner"` advances the chosen input's raw content verbatim (stricter elimination: low-quality syntheses cannot survive past their round). Both modes record the full synthesis + `winner_id` + reasoning into the trace and the SQLite cache.
 
 ## Match prompt
 
-The `match_prompt` is a template with three placeholders: `{LABEL}`,
-`{INPUTS}` (numbered list `1. /path/a.ts\n2. /path/b.ts`), `{N_INPUTS}`. The
-agent must call `pick_winner(winner_id, reasoning, markdown)` exactly once and
-then stop.
+`match_prompt` is a template with three placeholders: `{LABEL}`, `{INPUTS}` (numbered list `1. /path/a.ts\n2. /path/b.ts`), `{N_INPUTS}`. The agent must call `pick_winner(winner_id, reasoning, markdown)` exactly once and then stop.
 
 ## Evaluators
 
@@ -245,35 +173,13 @@ Every match's trace gets three scores:
 | `word_count_within_limit` | BOOLEAN | Synthesis ≤ `max_words` |
 | `synthesis_quality_judge` | NUMERIC 0–1 | LLM-as-judge: coherence, specificity, defensibility of the chosen winner |
 
-Plus a CATEGORICAL `winner_id` score (`input_1` or `input_2`) on every trace
-so you can filter the dataset run by which side won.
-
-The judge calls whatever OpenAI-compatible endpoint is configured under
-`judge.*`. The default is `moonshotai/kimi-k3`. The judgement fabric uses a
-deliberately selected frontier panel of structured-output-capable models:
-Kimi K3, GLM 5.2, and Claude Opus 5.
+Plus a CATEGORICAL `winner_id` score (`input_1` or `input_2`) on every trace, for filtering the dataset run by which side won. The judge calls the OpenAI-compatible endpoint configured under `judge.*`; default `moonshotai/kimi-k3`. The judgement fabric uses a frontier panel of structured-output-capable models: Kimi K3, GLM 5.2, and Claude Opus 5.
 
 ## Context optimizer
 
-The Prompt studio and each domain's **Improve rubric** action run a conservative
-DSPy + GEPA context-evolution pipeline. It requires at least seven human
-judgements, removes duplicate card pairs, and deterministically partitions the
-remaining examples into train, validation, and untouched holdout sets.
+The Prompt studio and each domain's Improve rubric action run a conservative DSPy + GEPA context-evolution pipeline: at least seven human judgements, duplicate card pairs removed, remaining examples deterministically partitioned into train, validation, and untouched holdout. Roles: Kimi K3 runs the judge and produces decision trajectories; GLM 5.2 reflects on per-example feedback while GEPA 0.1.4 searches a Pareto frontier under an explicit metric-call budget; Claude Opus 5 curates GEPA's discoveries into structured, incremental playbook entries without replacing the production seed prompt.
 
-The three frontier models have separate responsibilities:
-
-- Kimi K3 runs the judge and produces decision trajectories.
-- GLM 5.2 reflects on rich per-example feedback while GEPA 0.1.4 searches a
-  Pareto frontier under an explicit metric-call budget.
-- Claude Opus 5 curates GEPA's discoveries into structured, incremental
-  playbook entries without replacing the production seed prompt.
-
-The seed and curated candidate are evaluated on the same untouched holdout.
-A candidate label is created only when the candidate improves the verdict
-metric, does not reduce exact accuracy, and does not increase invalid outputs;
-otherwise the run records `plateau` or `regression` and retains production.
-Every run saves its configuration, prompt lineage, GEPA checkpoints, paired
-outcomes, and decision under `$DATA_TOURNAMENTS_HOME/optimizer/`.
+Seed and curated candidate are evaluated on the same untouched holdout. A candidate label is created only when the candidate improves the verdict metric, does not reduce exact accuracy, and does not increase invalid outputs; otherwise the run records `plateau` or `regression` and retains production. Every run saves its configuration, prompt lineage, GEPA checkpoints, paired outcomes, and decision under `$DATA_TOURNAMENTS_HOME/optimizer/`.
 
 ```sh
 python bin/optimize.py --domain my-domain \
@@ -281,24 +187,20 @@ python bin/optimize.py --domain my-domain \
   --max-metric-calls 40 --seed 0
 ```
 
-The direct bracket page also has a separate, legacy **Optimize prompt** helper.
-It uses `claude -p` with the current prompt, three sample conclusions, and a
-free-form critique; **Apply to config** writes that rewrite to tournament JSON.
-
 ## Input sources (new tournament form)
 
-Four ways to specify inputs, combinable:
+Four combinable ways to specify inputs:
 
-1. **Server-side file browser** — navigate folders, tick individual files, or
-   use `⊕` to select recursively. Sandbox is `TOURNAMENT_BROWSE_ROOTS`.
-2. **Upload** — drag-and-drop from the browser.
-3. **Database query** — sqlite:/// or postgres:// URL + a `SELECT name, content FROM …`
-   query. Preview shows first 5 rows; "Add to inputs" writes up to 1000 rows
-   into `$uploads/<name>/` and selects them.
-4. **JS transform** — upload one source file and write a JS function
-   `process(input) -> [{name, content}, ...]`. Each returned item becomes
-   one tournament input. Requires `node` on PATH.
+1. Server-side file browser: navigate folders, tick files, or `⊕` to select recursively. Sandbox is `TOURNAMENT_BROWSE_ROOTS`.
+2. Upload: drag-and-drop from the browser.
+3. Database query: sqlite:/// or postgres:// URL + a `SELECT name, content FROM …` query. Preview shows the first 5 rows; "Add to inputs" writes up to 1000 rows into `$uploads/<name>/` and selects them.
+4. JS transform: upload one source file and write a JS function `process(input) -> [{name, content}, ...]`; each returned item becomes one input. Requires `node` on PATH.
 
-Both DB and JS sources must yield `{name, content}`; the UI writes each entry
-as a file under `$uploads/<tournament-name>/<name>` and adds the path to the
-selected-inputs set.
+DB and JS sources must yield `{name, content}`; the UI writes each entry as `$uploads/<tournament-name>/<name>` and adds the path to the selected-inputs set.
+
+For a scheduler-only rollout during an existing execution batch,
+`CAMPAIGN_AUTHOR_RUNTIME` can pin the author command to its original immutable
+Nix runtime directory. It must contain `bin/campaign_vm_agent.py` directly under
+a Nix store entry. Keep this pin until the batch's author transitions are
+terminal: changing the command changes their recorded provenance. Without the
+pin, new author commands use the scheduler's runtime.

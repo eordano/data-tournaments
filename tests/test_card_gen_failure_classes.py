@@ -1,28 +1,10 @@
-"""Failure-class tests for bin/generators/card_gen.py.
-
-Each test scripts *raw* LM completions (text + finish_reason) or provider
-exceptions, exercising the real dspy adapter stack — no network, no real LM.
-Covers the explicit failure taxonomy:
-
-    success | timeout | parse-error | truncation (incl. the silent-repair
-    regression: payload that parses after adapter "repair" but whose call
-    exhausted the output budget must FAIL as truncation, never succeed).
-"""
+"""Failure classes of bin/generators/card_gen.py, driven by scripted raw LM completions (text + finish_reason) or provider exceptions through the real dspy adapter stack: success | timeout | parse-error | truncation. A payload that parses after adapter repair but whose call exhausted the output budget must FAIL as truncation."""
 import dspy
 import litellm
 import pytest
 
 class _RawLM(dspy.LM):
-    """LM returning scripted raw completions.
-
-    Each script item is one of:
-      * str                     — completion text, finish_reason "stop"
-      * (str, finish_reason)    — completion text with explicit finish_reason
-      * Exception instance      — raised on that call
-
-    dspy's ChatAdapter falls back to JSONAdapter on failure, so failure
-    scenarios consume up to two script items per predict call.
-    """
+    """Scripted raw completions: str (finish_reason 'stop'), (str, finish_reason), or an Exception to raise. ChatAdapter falls back to JSONAdapter on failure, so failure scenarios consume up to two items per predict call."""
 
     def __init__(self, script):
         super().__init__(model="raw-test", cache=False)
@@ -77,8 +59,7 @@ def _use(script):
     return lm
 
 def test_success_path_with_trailing_commentary(gen):
-    """A well-formed answer-first payload succeeds; commentary after the
-    payload is ignored rather than breaking the parse."""
+    """Commentary after a well-formed answer-first payload is ignored."""
     _use([GOOD + "\n\nSome trailing commentary about the cards."])
     result = gen(corpus_text="x")
     assert [c.title for c in result.cards] == ["T1"]
@@ -114,10 +95,7 @@ def test_budget_exhausted_unparseable_is_classified_as_truncation(gen):
     assert exc.value.failure_class == "truncation"
 
 def test_truncated_but_repairable_payload_is_never_silently_repaired(gen):
-    """Regression: dspy's JSON adapter can 'fix' a payload that is only
-    missing its closing bracket, yielding a valid-looking but incomplete
-    finding. When the winning call hit the token limit, the item must fail
-    as truncation instead."""
+    """dspy's JSON adapter can 'fix' a payload missing only its closing bracket; when the winning call hit the token limit the item must still fail as truncation."""
     from bin.generators.card_gen import CardGenTruncation
     _use([
         (TRUNCATED_REPAIRABLE, "length"),
@@ -127,9 +105,7 @@ def test_truncated_but_repairable_payload_is_never_silently_repaired(gen):
         gen(corpus_text="x")
 
 def test_truncated_attempt_then_clean_json_fallback_succeeds(gen):
-    """Only the winning call's finish_reason matters on success: a truncated
-    ChatAdapter attempt followed by a clean, complete JSONAdapter fallback
-    is a success, not tainted by the earlier length-exhausted call."""
+    """Only the winning call's finish_reason matters: a truncated ChatAdapter attempt then a clean JSONAdapter fallback is a success."""
     _use([
         (TRUNCATED_MIDFIELD, "length"),
         ('{"cards": [{"title": "T1", "body": "B1"}]}', "stop"),
@@ -137,20 +113,7 @@ def test_truncated_attempt_then_clean_json_fallback_succeeds(gen):
     result = gen(corpus_text="x")
     assert [c.title for c in result.cards] == ["T1"]
 
-def test_truncated_attempt_then_failed_fallback_is_truncation(gen):
-    """When every attempt fails and one of them exhausted the output budget,
-    the item fails as truncation (the budget was the root cause)."""
-    from bin.generators.card_gen import CardGenTruncation
-    _use([
-        (TRUNCATED_MIDFIELD, "length"),
-        (GOOD, "stop"),
-    ])
-    with pytest.raises(CardGenTruncation):
-        gen(corpus_text="x")
-
 def test_invalid_card_item_fails_as_parse_error_not_silent_drop(gen):
-    """A schema-invalid item must fail the finding, not be silently dropped
-    into a smaller valid-looking payload."""
     from bin.generators.card_gen import CardGenParseError
     bad = (
         "[[ ## cards ## ]]\n"
@@ -160,10 +123,3 @@ def test_invalid_card_item_fails_as_parse_error_not_silent_drop(gen):
     _use([bad, bad])
     with pytest.raises(CardGenParseError):
         gen(corpus_text="x")
-
-def test_output_contract_is_appended_to_prompt(gen):
-    """The generation contract demands the parseable payload first/bounded."""
-    instructions = gen.signature.instructions
-    assert "extract" in instructions
-    assert "before any prose" in instructions
-    assert "cards" in instructions

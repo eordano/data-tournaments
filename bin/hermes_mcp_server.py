@@ -1,31 +1,14 @@
 #!/usr/bin/env python3
-"""
-Minimal stdio MCP server for the tournament harness — Langfuse edition.
+"""Minimal stdio MCP server for the tournament harness (Langfuse edition).
 
-Exposes exactly two tools:
-  - read_file(path: str)
-        -> file contents (no sandbox); also recorded as a child observation
-           under the active trace.
-  - pick_winner(winner_id: int, reasoning: str, markdown: str)
-        -> declares which of the two inputs wins this match, and submits
-           a synthesis markdown. After this call the agent must stop.
-
-Config: a JSON file at $HERMES_HARNESS_CONFIG with the shape
-  {
-    "trace_id":              "<32-hex-otel-trace-id>",  // required for tracing
-    "parent_observation_id": "<16-hex-otel-span-id>",   // optional; child spans hang off this
-    "match_label":           "R1-3",                    // for span names
-    "n_inputs":              2,                          // 1 (bye) or 2
-    "outfile":               "/abs/synthesis.md",       // synthesis IPC channel
-    "winner_file":           "/abs/winner.json"         // winner_id IPC channel
-  }
-
-The orchestrator (run-tournament.py) opens the trace inside Langfuse.run_experiment
-and writes this file BEFORE invoking the agent, then blanks it after.
-Trace_id is the unique handle now — old per-token isolation is gone.
-
-If trace_id is missing or LANGFUSE_PUBLIC_KEY is unset, the server still works
-in degraded mode: tools behave as before, telemetry is skipped.
+Tools: read_file(path) -> contents (no sandbox), recorded as a child observation;
+pick_winner(winner_id, reasoning, markdown) -> declares the match winner + synthesis;
+the agent must stop after it.
+Config JSON at $HERMES_HARNESS_CONFIG: trace_id (32-hex, required for tracing),
+parent_observation_id (16-hex, optional), match_label, n_inputs (1 bye | 2), outfile
+(synthesis path), winner_file (winner.json path). run-tournament.py writes it before
+invoking the agent and blanks it after. Without trace_id or LANGFUSE_PUBLIC_KEY the
+tools still work; telemetry is skipped.
 """
 from __future__ import annotations
 
@@ -34,7 +17,7 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 CONFIG_PATH = os.environ.get("HERMES_HARNESS_CONFIG", "")
 PROTOCOL_VERSION = "2024-11-05"
@@ -95,7 +78,7 @@ def log(msg: str) -> None:
         pass
 
 _LF = None
-_LF_TRACE_CTX: Optional[dict] = None
+_LF_TRACE_CTX: dict | None = None
 
 def _init_langfuse(cfg: dict) -> None:
     """Initialize the Langfuse client + trace context once. Failures are non-fatal."""
@@ -125,7 +108,7 @@ def _init_langfuse(cfg: dict) -> None:
 
 def _emit_observation(name: str, *, as_type: str, input: Any = None,
                       output: Any = None, level: str = "DEFAULT",
-                      status_message: Optional[str] = None) -> None:
+                      status_message: str | None = None) -> None:
     """Emit one finished observation under the active trace."""
     if _LF is None or _LF_TRACE_CTX is None:
         return
@@ -143,8 +126,8 @@ def _emit_observation(name: str, *, as_type: str, input: Any = None,
     except Exception as e:
         log(f"langfuse: emit {name} failed: {e!r}")
 
-def _emit_score(name: str, value: Any, *, comment: Optional[str] = None,
-                data_type: Optional[str] = None) -> None:
+def _emit_score(name: str, value: Any, *, comment: str | None = None,
+                data_type: str | None = None) -> None:
     """Attach a score to the current trace. Used to surface winner_id."""
     if _LF is None or _LF_TRACE_CTX is None:
         return
@@ -174,6 +157,9 @@ def text_result(text: str, is_error: bool = False) -> dict:
         r["isError"] = True
     return r
 
+def error_result(msg: str) -> dict:
+    return text_result(f"ERROR: {msg}", is_error=True)
+
 def load_config() -> dict:
     if not CONFIG_PATH or not os.path.exists(CONFIG_PATH):
         return {}
@@ -197,7 +183,7 @@ def handle_read_file(args: dict) -> dict:
             level="ERROR",
             status_message=f"{type(e).__name__}: {e}",
         )
-        return text_result(f"ERROR: {e}", is_error=True)
+        return error_result(str(e))
 
     snippet = text if len(text) <= 4000 else text[:4000] + f"\n…[truncated {len(text) - 4000} bytes]"
     _emit_observation(
@@ -226,11 +212,11 @@ def handle_pick_winner(args: dict) -> dict:
             level="ERROR",
             status_message=msg,
         )
-        return text_result(f"ERROR: {msg}", is_error=True)
+        return error_result(msg)
     if not isinstance(reasoning, str) or not reasoning.strip():
-        return text_result("ERROR: reasoning must be a non-empty string", is_error=True)
+        return error_result("reasoning must be a non-empty string")
     if not isinstance(md, str) or not md.strip():
-        return text_result("ERROR: markdown must be a non-empty string", is_error=True)
+        return error_result("markdown must be a non-empty string")
 
     outfile = cfg.get("outfile")
     winner_file = cfg.get("winner_file")
@@ -242,7 +228,7 @@ def handle_pick_winner(args: dict) -> dict:
             level="ERROR",
             status_message="outfile/winner_file not configured",
         )
-        return text_result("ERROR: outfile/winner_file not configured", is_error=True)
+        return error_result("outfile/winner_file not configured")
 
     Path(outfile).write_text(md, encoding="utf-8")
     Path(winner_file).write_text(
@@ -319,9 +305,8 @@ def main() -> None:
                 log(f"shutdown flush failed: {e!r}")
             ok(rid, {})
             return
-        else:
-            if rid is not None:
-                err(rid, -32601, f"method not found: {method}")
+        elif rid is not None:
+            err(rid, -32601, f"method not found: {method}")
 
 if __name__ == "__main__":
     try:

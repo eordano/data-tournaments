@@ -17,7 +17,6 @@
     }:
     let
       system = "x86_64-linux";
-      pkgs = nixpkgs.legacyPackages.${system};
     in
     {
       packages.${system}.sandbox-guest = self.nixosConfigurations.sandbox.config.microvm.declaredRunner;

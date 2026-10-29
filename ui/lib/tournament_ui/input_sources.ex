@@ -1,11 +1,5 @@
 defmodule TournamentUi.InputSources do
-  @moduledoc """
-  Materialise "virtual inputs" (from a DB query or a JS transform) to real
-  files on disk so the harness can pass them as paths.
-
-  Both sources return `[%{name: String.t, content: String.t}, ...]`; we write
-  each entry to `$uploads/<slug>/<safe_name>` and return the absolute paths.
-  """
+  @moduledoc "Materialise virtual inputs (DB query or JS transform) as files under `$uploads/<slug>/<safe_name>`; both sources yield `[%{name, content}]`."
 
   alias TournamentUi.Builder
 
@@ -13,16 +7,7 @@ defmodule TournamentUi.InputSources do
   @max_entries 1000
   @max_content_bytes 1_000_000
 
-  # ── DB source ────────────────────────────────────────────────────────
-
-  @doc """
-  Runs a `SELECT name, content FROM …` query against a DB and returns a
-  preview list. `db_url` shapes we understand:
-    - `sqlite:///path/to/db.sqlite`
-    - `postgres://user:pass@host:port/db`
-
-  For postgres we require `psql` on PATH; for sqlite we require `sqlite3`.
-  """
+  @doc "Preview of a `SELECT name, content FROM …` query; `db_url` is `sqlite:///path` (needs `sqlite3`) or `postgres://user:pass@host:port/db` (needs `psql`)."
   def db_preview(db_url, query) do
     with {:ok, rows} <- db_fetch(db_url, query, @preview_cap) do
       {:ok, normalise(rows)}
@@ -49,12 +34,10 @@ defmodule TournamentUi.InputSources do
   end
 
   defp sqlite_fetch(path, query, limit) do
-    # Use the Exqlite driver already on deps.
     try do
       {:ok, conn} = Exqlite.Sqlite3.open(path, mode: :readonly)
 
       try do
-        # Wrap query so we always take ≤limit rows.
         wrapped = "SELECT name, content FROM (#{query}) LIMIT #{limit}"
         {:ok, stmt} = Exqlite.Sqlite3.prepare(conn, wrapped)
         rows = collect_sqlite(conn, stmt, [])
@@ -77,7 +60,6 @@ defmodule TournamentUi.InputSources do
   end
 
   defp psql_fetch(url, query, limit) do
-    # We wrap with row_to_json so psql emits compact JSON lines we can parse.
     sql = """
     SELECT json_build_object('name', name, 'content', content)::text
     FROM (#{query}) _sub
@@ -104,15 +86,7 @@ defmodule TournamentUi.InputSources do
     end
   end
 
-  # ── JS source ────────────────────────────────────────────────────────
-
-  @doc """
-  Runs a user-supplied JS transform on the given input content. The user's
-  code must define a function called `process(input)` that returns an array
-  of `{name, content}` objects. `input` is an object `{name, content}`.
-
-  Requires `node` on PATH.
-  """
+  @doc "Run a user JS transform (`process(input)` returning `[{name, content}]` for `input = {name, content}`); needs `node`."
   def js_preview(source_name, source_content, js_code) do
     js_fetch(source_name, source_content, js_code, @preview_cap)
   end
@@ -151,8 +125,6 @@ defmodule TournamentUi.InputSources do
         {:error, "node exit #{code}: #{String.slice(out, 0, 1000)}"}
     end
   end
-
-  # ── shared materialise ───────────────────────────────────────────────
 
   defp materialise(rows, tournament_name) do
     dir = Builder.upload_dir(tournament_name || "unnamed")

@@ -1,18 +1,11 @@
 """CLI bridge for the Phoenix /domains/new flow.
 
-Two modes:
-
-  draft mode (default):
-    bin/domain_builder_cli.py --description "..." --corpus-spec '<json>'
-    Calls DomainBuilder.draft, prints `DRAFT_JSON: {...}` so Phoenix can parse.
-
-  save mode:
-    bin/domain_builder_cli.py --save --name foo --description "..." \\
-        --generator-prompt "..." --judge-prompt "..." \\
-        --corpus-spec '<json>'
-    Pushes the prompts to Langfuse + creates the domain row.
+draft (default): --description "..." --corpus-spec '<json>' -> prints `DRAFT_JSON: {...}`.
+save: --save --name foo --description "..." --generator-prompt "..." --judge-prompt "..."
+--corpus-spec '<json>' -> pushes prompts to Langfuse + creates the domain row.
 """
 from __future__ import annotations
+
 import argparse
 import json
 import sys
@@ -22,12 +15,13 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from bin.env_loader import load_dotenv as _load_dotenv  # noqa: E402
+from bin.env_loader import load_dotenv as _load_dotenv
 
 _load_dotenv()
 
-from bin import domains as _domains  # noqa: E402
-from bin import prompts as _prompts  # noqa: E402
+from bin import domains as _domains
+from bin import prompts as _prompts
+
 
 def _sample_from_corpus(spec: dict, n: int = 3) -> list[dict]:
     """Cheaply pull up to `n` items from the corpus so DomainBuilder can peek."""
@@ -52,7 +46,7 @@ def _sample_from_corpus(spec: dict, n: int = 3) -> list[dict]:
             conn = sqlite3.connect(f"file:{spec['path']}?mode=ro", uri=True)
             conn.row_factory = sqlite3.Row
             for row in conn.execute(spec["query"] + f" LIMIT {n}"):
-                d = {k: row[k] for k in row.keys()}
+                d = dict(row)
                 out.append({"text": (d.get("text") or d.get("content") or "")[:400]})
             conn.close()
         except Exception:
@@ -61,6 +55,7 @@ def _sample_from_corpus(spec: dict, n: int = 3) -> list[dict]:
 
 def cmd_draft(args):
     import dspy
+
     from bin.generators.builder import DomainBuilder
     from bin.optimize import _build_lm
 
@@ -81,22 +76,22 @@ def cmd_draft(args):
         "judge_prompt": draft.judge_prompt,
     }))
 
-def cmd_save(args):
+def _push_prompts(name: str, generator: str, judge: str, *, skip_empty: bool) -> None:
+    for key, text in (("card-generator", generator), ("judge-instructions", judge)):
+        if text or not skip_empty:
+            _prompts.push(f"{key}:{name}", text, labels=["production"])
+
+def _named(args, flag: str):
+    """(corpus_spec, name) for --save/--edit; an empty --name is refused."""
     corpus_spec = json.loads(args.corpus_spec)
     name = args.name.strip()
     if not name:
-        raise SystemExit("--name is required for --save")
+        raise SystemExit(f"--name is required for {flag}")
+    return corpus_spec, name
 
-    _prompts.push(
-        f"card-generator:{name}",
-        args.generator_prompt,
-        labels=["production"],
-    )
-    _prompts.push(
-        f"judge-instructions:{name}",
-        args.judge_prompt,
-        labels=["production"],
-    )
+def cmd_save(args):
+    corpus_spec, name = _named(args, "--save")
+    _push_prompts(name, args.generator_prompt, args.judge_prompt, skip_empty=False)
     domain_id = _domains.create_domain(
         name=name,
         description=args.description,
@@ -107,25 +102,10 @@ def cmd_save(args):
     print(json.dumps({"domain_id": domain_id, "name": name}))
 
 def cmd_edit(args):
-    """Update an existing domain. Pushes new prompt versions (idempotent if
-    text is unchanged) and updates description + corpus_source."""
-    corpus_spec = json.loads(args.corpus_spec)
-    name = args.name.strip()
-    if not name:
-        raise SystemExit("--name is required for --edit")
-
-    if args.generator_prompt:
-        _prompts.push(
-            f"card-generator:{name}",
-            args.generator_prompt,
-            labels=["production"],
-        )
-    if args.judge_prompt:
-        _prompts.push(
-            f"judge-instructions:{name}",
-            args.judge_prompt,
-            labels=["production"],
-        )
+    """Push new prompt versions (idempotent on unchanged text), update description +
+    corpus_source."""
+    corpus_spec, name = _named(args, "--edit")
+    _push_prompts(name, args.generator_prompt, args.judge_prompt, skip_empty=True)
     _domains.update_domain(
         name,
         description=args.description if args.description else None,

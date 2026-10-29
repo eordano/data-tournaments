@@ -1,12 +1,9 @@
-"""Worker: hosts UnityReleaseWorkflow + activities (incl. projection writers).
+"""Worker hosting UnityReleaseWorkflow + activities.
 
-Run against a dev server:
-    nix run nixpkgs#temporal-cli -- server start-dev      # terminal 1
-    <venv-with-temporalio>/bin/python -m bin.release_workflow.worker  # terminal 2
+    nix run nixpkgs#temporal-cli -- server start-dev
+    <venv-with-temporalio>/bin/python -m bin.release_workflow.worker
 
-Env:
-    TEMPORAL_TARGET          (default localhost:7233)
-    DATA_TOURNAMENTS_HOME    projection sqlite location (bin.workflow_runs)
+Env: TEMPORAL_TARGET (default localhost:7233); DATA_TOURNAMENTS_HOME (projection sqlite, bin.workflow_runs).
 """
 
 from __future__ import annotations
@@ -24,8 +21,8 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from bin.release_workflow import activities  # noqa: E402
-from bin.release_workflow.workflow import UnityReleaseWorkflow  # noqa: E402
+from bin.release_workflow import activities
+from bin.release_workflow.workflow import UnityReleaseWorkflow
 
 TASK_QUEUE = os.environ.get("RELEASE_TASK_QUEUE", "unity-release")
 DEFAULT_TARGET = "localhost:7233"

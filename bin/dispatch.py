@@ -1,97 +1,64 @@
 #!/usr/bin/env python3
-"""Settled tournament position -> implementation queue: the dispatch spine.
+"""Settled tournament position -> implementation queue: the join between
+``swiss.standings`` and ``branch_author``, the only place an item stops being
+a judged artifact and becomes work.
 
-The tournament computes standings and nothing reads them; ``branch_author``
-routes by work type and nobody hands it one. This module is the join, and it
-is the only place in the tree where an item stops being a judged artifact and
-becomes work somebody (or something) starts.
+Ordering is ``swiss.standings`` (pairwise points, best first;
+docs/design/priority-tournament.md), never ``WorkOrderDraft.priority``, which
+rides along in the payload for later comparison only. Only items with a
+settled position are dispatched: the guard counts decided matches (wins +
+draws + losses), not ``played``, so an unplayed item is skipped rather than
+queued last. A discarded item is absent from standings; the pool is re-read
+inside the claim transaction because a run spends minutes per item and the
+judge queue keeps moving.
 
-What it dispatches on
----------------------
+Idempotence: the claim key is sha256 over the item's pool content (the pair
+key's identity applied to one side). A ``work_dispatch`` row is written at
+``claimed`` BEFORE the backend runs, under a partial UNIQUE index on (domain,
+dispatch key), carrying the deterministic branch name, pool id and pair keys;
+it then moves to exactly one terminal outcome. A kill in between leaves a row
+NAMING the branch, and the retry reports ``already-dispatched`` with the
+unresolved claim in its detail; only the unattended campaign worker, under an
+exclusive per-domain recovery lease, may re-adopt that exact row. A
+``failed`` row does not claim the key (nothing was authored) and never blocks
+the rest of the table.
 
-**Standing, never the self-assessed priority.** ``WorkOrderDraft.priority``
-is a model's absolute guess at an item it saw alone; the order here is
-``swiss.standings`` — points earned by pairwise comparison, best first
-(docs/design/priority-tournament.md, "The rule"). The priority field rides
-along in the payload so the two can be compared later; it never sorts.
+Return edge: :func:`standing_for_branch` rebuilds the standing from
+``work_dispatch``/``work_dispatch_pair`` so the campaign microVM validator
+can record the beat outcome as ranking evidence.
 
-**Only items with a settled position.** ``played == 0`` means no comparison
-established anything, and ``swiss.standings`` gives such an item rank 0 —
-the same rule ``WorkOrder.TournamentStanding`` enforces on the way in. An
-unplayed item is skipped, not dispatched at the bottom. The guard here is
-decided matches — wins + draws + losses — rather than ``played``, so a
-result that scores nothing can never buy a position on this queue.
-
-**Never a discarded item.** A discard is a verdict, not a loss: the item
-left the pool and is absent from standings entirely. The pool is re-read
-inside the claim transaction, because a dispatch run spends minutes per
-item and the judge queue keeps moving underneath it: an item discarded
-after the queue was computed must not still be handed to a backend.
-
-Idempotence
------------
-
-Dispatching a domain twice must not author twice. The claim key is
-``sha256`` over the item's pool content — the same content-derived identity
-the pair key is built from, applied to one side instead of two, so it is
-stable across re-generation, re-ranking and process restarts.
-
-The claim is written BEFORE the backend runs, not after it succeeds. A
-``work_dispatch`` row starts at ``claimed`` under a partial UNIQUE index on
-(domain, dispatch key), carrying the deterministic branch name, the pool it
-was ranked in and the pair keys its standing was earned on; when the beat
-resolves, that one row moves to exactly one terminal outcome. A kill
-anywhere in between therefore leaves a ledger row NAMING the branch rather
-than a real branch nobody recorded, and the retry reports
-``already-dispatched`` with the unresolved claim in its detail.
-
-A ``failed`` row deliberately does not claim the key: nothing was authored,
-so a retry is the honest behaviour. A failure also never blocks the rest of
-the table — the remaining top group is already settled.
-
-The return edge
----------------
-
-``work_dispatch``/``work_dispatch_pair`` are also what lets validation find
-its way home: :func:`standing_for_branch` rebuilds the standing an item was
-dispatched under from the ledger, so ``bin/branch_validator.validate`` can
-be handed the standing it already knows how to record as ranking evidence.
-Without the pool id and the pair keys persisted here, that edge is dead on
-every real invocation.
-
-Work-type routing
------------------
-
-``branch_author.is_authorable(None)`` fails OPEN so that callers carrying no
-work type keep working. Dispatch is fail-CLOSED in the other direction: an
-``investigation``, an unknown type, and an item with no declared type at all
-all route to ``human-queue`` and land in the ``work_type_refusal`` ledger.
-The reason is the failure mode the design names — an investigation handed to
-a backend does not fail, it produces an empty commit — and dispatch is the
-caller that always knows the work type, so it has no excuse to guess.
+Routing is fail-CLOSED (unlike ``branch_author.is_authorable(None)``): an
+``investigation``, an unknown type, and a missing work type all route to
+``human-queue`` and land in the ``work_type_refusal`` ledger, because an
+investigation handed to a backend produces an empty commit.
 """
+
 from __future__ import annotations
 
-import argparse
+import fcntl
 import json
-import os
 import sqlite3
 import sys
-from dataclasses import dataclass, field
+from collections.abc import Callable
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, field
+from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from bin import swiss  # noqa: E402
-from bin.branch_author import (  # noqa: E402
+from bin import dbutil, swiss
+from bin.branch_author import (
     AUTHORABLE_WORK_TYPES,
     AuthoringError,
     NotAuthorable,
+    WorkOrderRefused,
 )
-from bin.workorder import TournamentStanding  # noqa: E402
+from bin.cliutil import subcommands
+from bin.workorder import TournamentStanding, canonical_workorder_files
 
 DEST_BRANCH_AUTHOR = "branch-author"
 DEST_HUMAN_QUEUE = "human-queue"
@@ -116,42 +83,7 @@ assert set(PERSISTED_OUTCOMES).isdisjoint(REPORT_ONLY_OUTCOMES), (
 
 MIN_PLAYED_FOR_A_POSITION = 1
 
-A_SKIPPED_PAIRING_ESTABLISHES_NOTHING_SO_IT_IS_NOT_A_DECIDED_MATCH = (
-    "swiss records no result for a skipped pairing, so it moves no played "
-    "count and awards no rank. Dispatch filters on DECIDED matches (wins + "
-    "draws + losses) rather than Standing.played anyway: the two agree "
-    "today, and the filter is what keeps a position nothing established out "
-    "of the queue if they ever stop agreeing."
-)
-
 DEFAULT_BRANCH_PREFIX = "dispatch"
-
-
-def _data_home() -> Path:
-    return Path(os.environ.get("DATA_TOURNAMENTS_HOME", "/tmp/data-tournaments"))
-
-
-def _db_path() -> Path:
-    return _data_home() / "judgements.db"
-
-
-class _ClosingConnection(sqlite3.Connection):
-    """sqlite3.Connection whose ``with`` block also CLOSES on exit
-    (see bin/catalog.py for the fd-exhaustion rationale)."""
-
-    def __exit__(self, exc_type, exc, tb):
-        try:
-            return super().__exit__(exc_type, exc, tb)
-        finally:
-            self.close()
-
-
-def _connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(str(_db_path()), factory=_ClosingConnection)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA busy_timeout = 5000")
-    return conn
 
 
 _WORK_DISPATCH_DDL = """
@@ -197,7 +129,9 @@ CREATE TRIGGER IF NOT EXISTS work_dispatch_only_a_claim_resolves_once
     OR NEW.points <> OLD.points
     OR NEW.played <> OLD.played
     OR NEW.rounds <> OLD.rounds
+    OR NEW.work_type <> OLD.work_type
     OR NEW.destination <> OLD.destination
+    OR NEW.branch_name <> OLD.branch_name
     OR NEW.created_at <> OLD.created_at
   BEGIN
     SELECT RAISE(ABORT, 'a work_dispatch row moves from its claim to ONE terminal outcome and nowhere else; the claimed standing is immutable');
@@ -219,28 +153,93 @@ CREATE TRIGGER IF NOT EXISTS work_dispatch_pair_immutable
 CREATE TRIGGER IF NOT EXISTS work_dispatch_pair_no_delete
   BEFORE DELETE ON work_dispatch_pair
   BEGIN SELECT RAISE(ABORT, 'work_dispatch_pair rows are append-only'); END;
+
+CREATE TABLE IF NOT EXISTS work_dispatch_recovery (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  dispatch_id INTEGER NOT NULL REFERENCES work_dispatch(id),
+  source      TEXT NOT NULL CHECK (length(trim(source)) > 0),
+  detail      TEXT NOT NULL DEFAULT '',
+  created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_work_dispatch_recovery_dispatch
+  ON work_dispatch_recovery(dispatch_id, id);
+CREATE TRIGGER IF NOT EXISTS work_dispatch_recovery_immutable
+  BEFORE UPDATE ON work_dispatch_recovery
+  BEGIN SELECT RAISE(ABORT, 'work_dispatch recovery rows are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS work_dispatch_recovery_no_delete
+  BEFORE DELETE ON work_dispatch_recovery
+  BEGIN SELECT RAISE(ABORT, 'work_dispatch recovery rows are append-only'); END;
 """
 
 _WORK_DISPATCH_ADDED_COLUMNS = (
     ("pool_id", "TEXT NOT NULL DEFAULT ''"),
     ("rounds", "INTEGER NOT NULL DEFAULT 0"),
+    ("author_attempt_id", "INTEGER"),
+    ("author_attempt_ordinal", "INTEGER"),
+    ("author_dispatch_id", "INTEGER"),
+    ("author_context_digest", "TEXT"),
 )
 
 
-def _ensure_schema(conn) -> None:
-    """Apply the ledger DDL, then add the columns a ledger written before the
-    return edge existed predates.
+def _work_dispatch_attempt_trigger_ddl(operation: str) -> str:
+    """Bind an authored outcome to the exact append-only producing attempt."""
+    if operation not in ("INSERT", "UPDATE"):
+        raise ValueError(f"unsupported trigger operation {operation!r}")
+    suffix = operation.lower()
+    return f"""
+    CREATE TRIGGER IF NOT EXISTS work_dispatch_author_attempt_{suffix}
+      BEFORE {operation} ON work_dispatch
+      WHEN (
+        NEW.outcome='authored' AND NOT EXISTS (
+          SELECT 1 FROM branch_author_attempt a
+          JOIN branch_author_attempt_event e
+            ON e.attempt_id=a.id AND e.kind='candidate'
+          JOIN branch_authoring ba
+            ON ba.id=NEW.authoring_id AND ba.author_attempt_id=a.id
+          JOIN domain d ON d.id=NEW.domain_id
+          WHERE a.id=NEW.author_attempt_id
+            AND a.ordinal=NEW.author_attempt_ordinal
+            AND a.dispatch_id=NEW.id
+            AND NEW.author_dispatch_id=NEW.id
+            AND a.author_context_digest=NEW.author_context_digest
+            AND json_extract(a.author_context,'$.WORKORDER_DISPATCH_ID')=
+                CAST(NEW.id AS TEXT)
+            AND json_extract(a.author_context,'$.WORKORDER_DOMAIN')=d.name
+            AND json_extract(a.author_context,'$.WORKORDER_KEY')=NEW.dispatch_key
+            AND json_extract(a.author_context,'$.WORKORDER_ITEM_ID')=NEW.item_id
+            AND json_extract(a.author_context,'$.WORKORDER_POOL_ID')=NEW.pool_id
+            AND json_extract(a.author_context,'$.WORKORDER_WORK_TYPE')=NEW.work_type
+            AND json_extract(a.author_context,'$.WORKORDER_RANK')=
+                CAST(NEW.standing_rank AS TEXT)
+            AND json_extract(a.author_context,'$.WORKORDER_POINTS')=
+                CAST(NEW.points AS TEXT)
+            AND json_extract(a.author_context,'$.WORKORDER_PLAYED')=
+                CAST(NEW.played AS TEXT)
+            AND ba.fix_branch_id=NEW.fix_branch_id)
+      ) OR (
+        NEW.outcome<>'authored' AND (
+          NEW.author_attempt_id IS NOT NULL OR
+          NEW.author_attempt_ordinal IS NOT NULL OR
+          NEW.author_dispatch_id IS NOT NULL OR
+          NEW.author_context_digest IS NOT NULL)
+      )
+      BEGIN SELECT RAISE(ABORT,
+        'work_dispatch author attempt does not match authored provenance'); END
+    """
 
-    A row from before this migration carries pool_id '' and rounds 0, and
-    :func:`standing_for_branch` refuses it BY NAME rather than inventing a
-    pool for it: the return edge for those branches was never recorded, and
-    guessing one would key a beat outcome to a pool nobody ranked in.
+
+def _ensure_schema(conn) -> None:
+    """Apply the ledger DDL and add the return-edge columns. Pre-migration rows
+    carry pool_id '' and rounds 0; :func:`standing_for_branch` refuses them
+    BY NAME rather than inventing a pool.
     """
     conn.executescript(_WORK_DISPATCH_DDL)
     columns = {row[1] for row in conn.execute("PRAGMA table_info(work_dispatch)")}
     for column, decl in _WORK_DISPATCH_ADDED_COLUMNS:
         if column not in columns:
             conn.execute(f"ALTER TABLE work_dispatch ADD COLUMN {column} {decl}")
+    for operation in ("INSERT", "UPDATE"):
+        conn.execute(_work_dispatch_attempt_trigger_ddl(operation))
     conn.commit()
 
 
@@ -249,52 +248,49 @@ def init() -> None:
     from bin import branch_author
 
     branch_author.init()
-    with _connect() as conn:
+    with dbutil.connect() as conn:
         _ensure_schema(conn)
 
 
 def dispatch_key(content: str) -> str:
-    """The stable identity of one dispatchable item.
-
-    sha256 over the pool content, which is the canonical JSON of the judged
-    payload — the same material the pair key hashes, taken one side at a
-    time. Regenerating the same work order yields the same key, so a second
-    dispatch run recognises it without anybody allocating an id.
+    """sha256 over the pool content (canonical JSON of the judged payload, the
+    pair key's material one side at a time); stable across re-generation.
     """
     return swiss.content_digest(content)
 
 
 def work_type_of(payload: Any) -> str:
-    """The declared ``WorkOrder.work_type`` of a judged payload, or ''.
-
-    '' is not a default work type; it means the payload declared none, which
-    routes to a person.
+    """Declared ``WorkOrder.work_type`` of a judged payload, or '' (none
+    declared, which routes to a person).
     """
     if not isinstance(payload, dict):
         return ""
     order = payload.get("work_order")
-    if isinstance(order, dict):
-        declared = order.get("work_type")
+    for source in ((order if isinstance(order, dict) else {}), payload):
+        declared = source.get("work_type")
         if isinstance(declared, str) and declared.strip():
             return declared.strip().lower()
-    declared = payload.get("work_type")
-    if isinstance(declared, str) and declared.strip():
-        return declared.strip().lower()
     return ""
 
 
-def destination_for(work_type: Optional[str]) -> str:
-    """Where an item of this work type goes.
+def workorder_files_of(payload: Any) -> list[str]:
+    """Canonical WorkOrder.files scope (empty when the order declares none)."""
+    if not isinstance(payload, dict):
+        return []
+    order = payload.get("work_order")
+    if not isinstance(order, dict):
+        return []
+    return canonical_workorder_files(order.get("files", []))
 
-    Fail-closed: only the mechanically-authorable types reach a backend.
-    ``None`` and '' are NOT treated as "routing not enforced" here the way
-    ``branch_author.is_authorable`` treats them — dispatch always knows the
-    work type it read off the payload, so an absent one is a defect in the
-    item, and sending it to a backend would produce the empty commit the
-    routing rule exists to prevent.
+
+def destination_for(work_type: str | None) -> str:
+    """Fail-closed: only mechanically-authorable types reach a backend; ``None``
+    and '' route to a person (unlike ``branch_author.is_authorable``), since
+    an absent work type is a defect in the item.
     """
-    return (DEST_BRANCH_AUTHOR if work_type in AUTHORABLE_WORK_TYPES
-            else DEST_HUMAN_QUEUE)
+    return (
+        DEST_BRANCH_AUTHOR if work_type in AUTHORABLE_WORK_TYPES else DEST_HUMAN_QUEUE
+    )
 
 
 @dataclass(frozen=True)
@@ -308,6 +304,7 @@ class QueueEntry:
     destination: str
     title: str
     standing: TournamentStanding
+    workorder_files: list[str] = field(default_factory=list)
     payload: dict = field(default_factory=dict, repr=False)
 
     @property
@@ -326,6 +323,7 @@ class QueueEntry:
             "points": self.points,
             "played": self.played,
             "work_type": self.work_type,
+            "workorder_files": list(self.workorder_files),
             "destination": self.destination,
             "title": self.title,
             "standing": self.standing.model_dump(),
@@ -345,27 +343,17 @@ class DispatchRecord:
     title: str = ""
     detail: str = ""
     branch_name: str = ""
-    fix_branch_id: Optional[int] = None
-    authoring_id: Optional[int] = None
-    refusal_id: Optional[int] = None
-    dispatch_id: Optional[int] = None
+    fix_branch_id: int | None = None
+    authoring_id: int | None = None
+    author_attempt_id: int | None = None
+    author_attempt_ordinal: int | None = None
+    author_dispatch_id: int | None = None
+    author_context_digest: str | None = None
+    refusal_id: int | None = None
+    dispatch_id: int | None = None
 
     def to_dict(self) -> dict:
-        return {
-            "key": self.key,
-            "item_id": self.item_id,
-            "rank": self.rank,
-            "work_type": self.work_type,
-            "destination": self.destination,
-            "outcome": self.outcome,
-            "title": self.title,
-            "detail": self.detail,
-            "branch_name": self.branch_name,
-            "fix_branch_id": self.fix_branch_id,
-            "authoring_id": self.authoring_id,
-            "refusal_id": self.refusal_id,
-            "dispatch_id": self.dispatch_id,
-        }
+        return asdict(self)
 
 
 def _title_of(payload: Any) -> str:
@@ -381,7 +369,7 @@ def _title_of(payload: Any) -> str:
     return ""
 
 
-def _pair_keys_for(pool: "swiss.Pool", item_id: str) -> list[str]:
+def _pair_keys_for(pool: swiss.Pool, item_id: str) -> list[str]:
     keys: list[str] = []
     for result in swiss.live_results(pool):
         if item_id in (result.item_a, result.item_b) and result.pair_key not in keys:
@@ -389,30 +377,25 @@ def _pair_keys_for(pool: "swiss.Pool", item_id: str) -> list[str]:
     return keys
 
 
-def decided_matches(row: "swiss.Standing") -> int:
-    """How many of this item's played matches DECIDED something.
-
-    ``Standing.played`` counts every pairing the engine recorded a result
-    for; a bye, a discard survivor and a skip get no result at all. Counting
-    wins + draws + losses keeps dispatch honest even for a result whose
-    outcome scores nothing.
+def decided_matches(row: swiss.Standing) -> int:
+    """wins + draws + losses; ``Standing.played`` also counts pairings whose
+    result scores nothing.
     """
     return row.wins + row.draws + row.losses
 
 
 def queue_from_pool(
-    pool: "swiss.Pool",
+    pool: swiss.Pool,
     *,
     pool_id: str = "",
     min_played: int = MIN_PLAYED_FOR_A_POSITION,
-    limit: Optional[int] = None,
+    limit: int | None = None,
 ) -> list[QueueEntry]:
-    """The settled items of a pool, in standings order.
-
-    Storage-agnostic on purpose (``swiss.Pool`` is an in-memory value), so
-    the ordering rule can be exercised without a database. ``min_played``
-    counts :func:`decided_matches`, never ``Standing.played`` — see
-    A_SKIPPED_PAIRING_ESTABLISHES_NOTHING_SO_IT_IS_NOT_A_DECIDED_MATCH.
+    """Settled items of an in-memory ``swiss.Pool`` in standings order.
+    ``min_played`` counts :func:`decided_matches`, never ``Standing.played``:
+    swiss records no result for a skipped pairing (no played count, no rank),
+    and the filter is what keeps a position nothing established out of the
+    queue if the two ever stop agreeing.
     """
     if min_played < MIN_PLAYED_FOR_A_POSITION:
         raise ValueError(
@@ -437,6 +420,7 @@ def queue_from_pool(
                 work_type=work_type,
                 destination=destination_for(work_type),
                 title=_title_of(payload),
+                workorder_files=workorder_files_of(payload),
                 standing=TournamentStanding(
                     points=row.points,
                     played=row.played,
@@ -454,41 +438,37 @@ def queue_from_pool(
 
 
 def _resolve_domain(domain) -> tuple[int, str]:
-    with _connect() as conn:
-        if isinstance(domain, int) or (isinstance(domain, str) and domain.isdigit()):
-            row = conn.execute(
-                "SELECT id, name FROM domain WHERE id=?", (int(domain),)
-            ).fetchone()
-        else:
-            row = conn.execute(
-                "SELECT id, name FROM domain WHERE name=?", (str(domain),)
-            ).fetchone()
+    by_id = isinstance(domain, int) or (isinstance(domain, str) and domain.isdigit())
+    with dbutil.connect() as conn:
+        row = conn.execute(
+            f"SELECT id, name FROM domain WHERE {'id' if by_id else 'name'}=?",
+            (int(domain) if by_id else str(domain),),
+        ).fetchone()
     if row is None:
-        raise LookupError(f"no domain {domain!r} in {_db_path()}")
+        raise LookupError(f"no domain {domain!r} in {dbutil.db_path()}")
     return int(row["id"]), str(row["name"])
 
 
-def _config_for(conn, domain_id: int, rubric: Optional[str]):
-    """The human job configuration this dispatch reads the pool through.
-
-    ``bin.generate_cards`` falls back to an arbitrary active human config
-    when the requested rubric matches none, which is right for a draw (some
-    ordering is better than none) and wrong here: dispatch turns the
-    resulting order into REAL branches, so an explicit --rubric that matched
-    nothing must raise rather than author under a rubric nobody asked for.
+def _config_for(conn, domain_id: int, rubric: str | None):
+    """The human job configuration to read the pool through. Unlike
+    ``bin.generate_cards`` (arbitrary active human config fallback), an
+    explicit --rubric matching nothing raises: dispatch authors REAL
+    branches.
     """
     from bin import generate_cards
 
     cfg = generate_cards._human_config_for_rubric(conn, domain_id, rubric)
     if rubric is not None and cfg["name"] != rubric:
-        available = sorted({
-            row["name"]
-            for row in conn.execute(
-                "SELECT t.name AS name FROM job_configuration c "
-                "JOIN eval_template t ON t.id = c.template_id "
-                "WHERE c.status='active' AND c.rater_type='human'"
-            ).fetchall()
-        })
+        available = sorted(
+            {
+                row["name"]
+                for row in conn.execute(
+                    "SELECT t.name AS name FROM job_configuration c "
+                    "JOIN eval_template t ON t.id = c.template_id "
+                    "WHERE c.status='active' AND c.rater_type='human'"
+                ).fetchall()
+            }
+        )
         raise ValueError(
             f"rubric {rubric!r} matches no active human job configuration; "
             f"available: {available}. Refusing to author branches under "
@@ -497,16 +477,12 @@ def _config_for(conn, domain_id: int, rubric: Optional[str]):
     return cfg
 
 
-def _load(domain, rubric: Optional[str]):
-    """(domain_id, domain_name, pool) for a domain's judged queue rows.
-
-    The pending queue IS the tournament store; rebuilding the pool through
-    bin.generate_cards keeps ONE loader in the tree rather than a second
-    reader of the same payload shape that can drift from it.
+def _load(domain, rubric: str | None):
+    """(domain_id, domain_name, pool) for a domain, rebuilt through
+    bin.generate_cards so the tree keeps ONE loader for the pending queue.
     """
     domain_id, domain_name = _resolve_domain(domain)
-    conn = sqlite3.connect(str(_db_path()))
-    conn.row_factory = sqlite3.Row
+    conn = dbutil.connect()
     try:
         cfg = _config_for(conn, domain_id, rubric)
         from bin import generate_cards
@@ -517,16 +493,16 @@ def _load(domain, rubric: Optional[str]):
     return domain_id, domain_name, pool
 
 
-def pool_id_for(domain_id: int, pool: "swiss.Pool") -> str:
+def pool_id_for(domain_id: int, pool: swiss.Pool) -> str:
     return f"domain:{domain_id}:{pool.rubric_id}:v{pool.rubric_version}"
 
 
 def queue(
     domain,
     *,
-    rubric: Optional[str] = None,
+    rubric: str | None = None,
     min_played: int = MIN_PLAYED_FOR_A_POSITION,
-    limit: Optional[int] = None,
+    limit: int | None = None,
 ) -> list[QueueEntry]:
     """The implementation queue for a domain: settled items, best first."""
     domain_id, _name, pool = _load(domain, rubric)
@@ -539,13 +515,11 @@ def queue(
 
 
 def claimed_keys(domain_id: int) -> set[str]:
-    """Dispatch keys this domain has already handed off (failures excluded —
-    nothing was authored, so a retry is honest)."""
-    with _connect() as conn:
+    """Dispatch keys already handed off, failures excluded (nothing was authored)."""
+    with dbutil.connect() as conn:
         _ensure_schema(conn)
         rows = conn.execute(
-            "SELECT dispatch_key FROM work_dispatch "
-            "WHERE domain_id=? AND outcome <> ?",
+            "SELECT dispatch_key FROM work_dispatch WHERE domain_id=? AND outcome <> ?",
             (domain_id, OUTCOME_FAILED),
         ).fetchall()
     return {r["dispatch_key"] for r in rows}
@@ -563,43 +537,27 @@ def _pair_keys_of(conn, dispatch_id: int) -> list[str]:
 
 
 def dispatched(domain=None) -> list[dict]:
-    """The dispatch ledger, oldest first, each row carrying the pair keys the
-    item's standing was earned on."""
-    with _connect() as conn:
+    """The dispatch ledger, oldest first, with each row's pair keys."""
+    with dbutil.connect() as conn:
         _ensure_schema(conn)
-        if domain is None:
-            rows = conn.execute(
-                "SELECT * FROM work_dispatch ORDER BY id"
-            ).fetchall()
-        else:
-            domain_id, _name = _resolve_domain(domain)
-            rows = conn.execute(
-                "SELECT * FROM work_dispatch WHERE domain_id=? ORDER BY id",
-                (domain_id,),
-            ).fetchall()
-        out = []
-        for row in rows:
-            record = dict(row)
-            record["pair_keys"] = _pair_keys_of(conn, row["id"])
-            out.append(record)
-    return out
+        where, params = (
+            ("", ())
+            if domain is None
+            else (" WHERE domain_id=?", (_resolve_domain(domain)[0],))
+        )
+        rows = conn.execute(
+            f"SELECT * FROM work_dispatch{where} ORDER BY id", params
+        ).fetchall()
+        return [dict(row, pair_keys=_pair_keys_of(conn, row["id"])) for row in rows]
 
 
-def standing_for_branch(fix_branch_id: int) -> Optional[dict]:
-    """The standing the dispatcher recorded for the item a branch implements.
-
-    This is the return edge's lookup: ``bin/fix_branches.py`` hands the result
-    straight to ``branch_validator.validate(standing=...)``, which keys the
-    beat outcome back to the judgements that produced it. ``None`` means this
-    branch did not come out of a tournament, and validation runs without a
-    return edge — a legitimate case (a hand-registered fix branch), not a
-    degraded one.
-
-    A ledger row written before the pool id was persisted is refused BY NAME:
-    its return edge was never recorded, and inventing a pool for it would key
-    a beat outcome to a ranking that never happened.
+def standing_for_branch(fix_branch_id: int) -> dict | None:
+    """The standing recorded for the item a branch implements
+    (the campaign validator records it as ranking evidence). ``None``: not from a
+    tournament, a legitimate case. A ledger row without a persisted pool id
+    is refused BY NAME.
     """
-    with _connect() as conn:
+    with dbutil.connect() as conn:
         _ensure_schema(conn)
         row = conn.execute(
             "SELECT * FROM work_dispatch WHERE fix_branch_id=? "
@@ -628,39 +586,132 @@ def standing_for_branch(fix_branch_id: int) -> Optional[dict]:
 
 @dataclass(frozen=True)
 class Claim:
-    """The outcome of trying to take an item off the queue.
-
-    ``status`` is ``claimed`` (this run owns the item and ``dispatch_id``
-    names its ledger row), ``already-dispatched`` (another row already holds
-    the key), or ``discarded-since-queued`` (a judge ejected the item while
-    this run was working on the items above it).
+    """``status``: ``claimed`` (``dispatch_id`` names the ledger row),
+    ``already-dispatched`` (another row holds the key), or
+    ``discarded-since-queued`` (a judge ejected the item mid-run).
     """
 
     status: str
-    dispatch_id: Optional[int] = None
+    dispatch_id: int | None = None
     detail: str = ""
+    recovered: bool = False
+
+
+@contextmanager
+def _domain_dispatch_lock(domain_id: int):
+    """Advisory per-domain lease held by the unattended worker for its whole
+    serial dispatch; the kernel releases it on process death, so a
+    replacement may re-adopt a ``claimed`` row SQLite cannot prove orphaned.
+    """
+    lock_dir = dbutil.data_home() / "dispatch-locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    with (lock_dir / f"domain-{domain_id}.lock").open("a+") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def _recover_claim(
+    conn: sqlite3.Connection,
+    domain_id: int,
+    entry: QueueEntry,
+    *,
+    branch_name: str,
+    workorder_ref: str,
+    source: str,
+) -> Claim | None:
+    """Re-adopt the exact unresolved row, or refuse changed inputs."""
+    row = conn.execute(
+        "SELECT * FROM work_dispatch WHERE domain_id=? AND dispatch_key=? "
+        "AND outcome=? ORDER BY id DESC LIMIT 1",
+        (domain_id, entry.key, OUTCOME_CLAIMED),
+    ).fetchone()
+    if row is None:
+        return None
+
+    expected = {
+        "item_id": entry.item_id,
+        "pool_id": entry.standing.pool_id,
+        "standing_rank": entry.rank,
+        "points": entry.points,
+        "played": entry.played,
+        "rounds": entry.standing.rounds,
+        "work_type": entry.work_type,
+        "destination": entry.destination,
+        "workorder_ref": workorder_ref,
+        "branch_name": branch_name,
+    }
+    changed = [name for name, value in expected.items() if row[name] != value]
+    if changed:
+        raise RuntimeError(
+            f"work_dispatch row {row['id']} is unresolved but its immutable "
+            f"claim no longer matches {', '.join(changed)}; refusing to "
+            "re-adopt it or consume a later standing"
+        )
+    detail = (
+        f"re-adopted unresolved work_dispatch row {row['id']} under the "
+        f"exclusive domain-{domain_id} recovery lease"
+    )
+    conn.execute(
+        "INSERT INTO work_dispatch_recovery(dispatch_id,source,detail) VALUES (?,?,?)",
+        (row["id"], source, detail),
+    )
+    return Claim(
+        status=OUTCOME_CLAIMED,
+        dispatch_id=int(row["id"]),
+        detail=detail,
+        recovered=True,
+    )
+
+
+def _recovery_first_entries(
+    domain_id: int, entries: list[QueueEntry]
+) -> list[QueueEntry]:
+    """Order every unresolved durable claim (by ledger id) before any new
+    claim; refuse the whole beat if one no longer belongs to the current
+    bounded queue.
+    """
+    with dbutil.connect() as conn:
+        rows = conn.execute(
+            "SELECT id,dispatch_key FROM work_dispatch "
+            "WHERE domain_id=? AND outcome=? ORDER BY id",
+            (domain_id, OUTCOME_CLAIMED),
+        ).fetchall()
+    if not rows:
+        return entries
+
+    by_key = {entry.key: entry for entry in entries}
+    missing = [row for row in rows if row["dispatch_key"] not in by_key]
+    if missing:
+        claims = ", ".join(f"{row['id']}:{row['dispatch_key'][:12]}" for row in missing)
+        raise RuntimeError(
+            f"unresolved work_dispatch claim(s) {claims} are outside the "
+            "current bounded queue; refusing to take a new claim"
+        )
+
+    claimed_keys = {row["dispatch_key"] for row in rows}
+    return [by_key[row["dispatch_key"]] for row in rows] + [
+        entry for entry in entries if entry.key not in claimed_keys
+    ]
 
 
 def _claim(
     domain_id: int,
     entry: QueueEntry,
     *,
-    rubric: Optional[str],
+    rubric: str | None,
     branch_name: str,
     workorder_ref: str,
+    recover_unresolved: bool = False,
+    recovery_source: str = "campaign-automation-worker",
 ) -> Claim:
-    """Take ownership of ONE item before any backend runs.
-
-    Everything that can invalidate the queue is re-read HERE, in the
-    transaction that writes the claim, because the snapshot the run started
-    from is minutes old by the time the table's tail is reached:
-
-    * the pool is rebuilt from the judge queue as it stands NOW, so an item
-      discarded since it was queued leaves without a branch;
-    * the claim itself is the UNIQUE index, so a concurrent run (or a
-      previous one) losing the race is reported ``already-dispatched``
-      instead of raising sqlite3.IntegrityError out of the middle of the
-      table.
+    """Take ownership of ONE item before any backend runs, re-reading in the
+    claim transaction what can invalidate a minutes-old snapshot: the pool
+    (an item discarded since queueing leaves without a branch) and the
+    UNIQUE index (a lost race reports ``already-dispatched`` instead of
+    raising IntegrityError).
     """
     from bin import generate_cards
 
@@ -668,13 +719,19 @@ def _claim(
         f"{entry.destination!r} is not a destination; every item goes to "
         f"exactly one of {DESTINATIONS}"
     )
-    conn = _connect()
+    conn = dbutil.connect()
     conn.isolation_level = None
     try:
         _ensure_schema(conn)
         conn.execute("BEGIN IMMEDIATE")
         cfg = _config_for(conn, domain_id, rubric)
         pool = generate_cards._load_pool(conn, domain_id, cfg)
+        item = pool.items.get(entry.item_id)
+        if item is None or dispatch_key(item.content) != entry.key:
+            conn.execute("ROLLBACK")
+            raise RuntimeError(
+                "selected dispatch payload no longer matches its immutable snapshot"
+            )
         if entry.item_id in pool.discarded:
             conn.execute("ROLLBACK")
             dropped = pool.discarded[entry.item_id]
@@ -710,8 +767,28 @@ def _claim(
             )
         except sqlite3.IntegrityError:
             conn.execute("ROLLBACK")
+            if recover_unresolved:
+                conn.execute("BEGIN IMMEDIATE")
+                recovered = _recover_claim(
+                    conn,
+                    domain_id,
+                    entry,
+                    branch_name=branch_name,
+                    workorder_ref=workorder_ref,
+                    source=recovery_source,
+                )
+                if recovered is not None:
+                    conn.execute("COMMIT")
+                    return recovered
+                conn.execute("ROLLBACK")
+            holder = conn.execute(
+                "SELECT id FROM work_dispatch WHERE domain_id=? "
+                "AND dispatch_key=? AND outcome<>? ORDER BY id DESC LIMIT 1",
+                (domain_id, entry.key, OUTCOME_FAILED),
+            ).fetchone()
             return Claim(
                 status=OUTCOME_ALREADY_DISPATCHED,
+                dispatch_id=int(holder["id"]) if holder is not None else None,
                 detail=_claim_holder(conn, domain_id, entry.key),
             )
         dispatch_id = cur.lastrowid
@@ -727,11 +804,9 @@ def _claim(
 
 
 def _claim_holder(conn, domain_id: int, key: str) -> str:
-    """Why an item is already dispatched, in the words an operator needs.
-
-    An UNRESOLVED claim is the interesting case: a previous run was killed
-    between taking the key and finishing the beat, so the branch it names may
-    exist in git with nothing else recorded about it.
+    """Operator-facing reason an item is already dispatched; an UNRESOLVED
+    claim means a killed run may have left the named branch in git with
+    nothing else recorded.
     """
     row = conn.execute(
         "SELECT id, outcome, branch_name FROM work_dispatch "
@@ -754,10 +829,14 @@ def _resolve(
     dispatch_id: int,
     *,
     outcome: str,
-    branch_name: Optional[str] = None,
-    fix_branch_id: Optional[int] = None,
-    authoring_id: Optional[int] = None,
-    refusal_id: Optional[int] = None,
+    branch_name: str | None = None,
+    fix_branch_id: int | None = None,
+    authoring_id: int | None = None,
+    author_attempt_id: int | None = None,
+    author_attempt_ordinal: int | None = None,
+    author_dispatch_id: int | None = None,
+    author_context_digest: str | None = None,
+    refusal_id: int | None = None,
     detail: str = "",
 ) -> None:
     """Move a claim to its ONE terminal outcome."""
@@ -766,15 +845,28 @@ def _resolve(
         f"{OUTCOME_ALREADY_DISPATCHED} and {OUTCOME_DISCARDED_SINCE_QUEUED} "
         "are reports about a row that was never taken, never a row's state"
     )
-    with _connect() as conn:
+    with dbutil.connect() as conn:
         _ensure_schema(conn)
         cur = conn.execute(
             "UPDATE work_dispatch SET outcome=?, "
             "branch_name=COALESCE(?, branch_name), fix_branch_id=?, "
-            "authoring_id=?, refusal_id=?, detail=? "
+            "authoring_id=?, author_attempt_id=?, author_attempt_ordinal=?, "
+            "author_dispatch_id=?, author_context_digest=?, refusal_id=?, detail=? "
             "WHERE id=? AND outcome=?",
-            (outcome, branch_name, fix_branch_id, authoring_id, refusal_id,
-             detail, dispatch_id, OUTCOME_CLAIMED),
+            (
+                outcome,
+                branch_name,
+                fix_branch_id,
+                authoring_id,
+                author_attempt_id,
+                author_attempt_ordinal,
+                author_dispatch_id,
+                author_context_digest,
+                refusal_id,
+                detail,
+                dispatch_id,
+                OUTCOME_CLAIMED,
+            ),
         )
         if cur.rowcount != 1:
             raise RuntimeError(
@@ -784,26 +876,22 @@ def _resolve(
         conn.commit()
 
 
-def branch_name_for(entry: QueueEntry, *, domain_id: int,
-                    prefix: str = DEFAULT_BRANCH_PREFIX) -> str:
-    """Deterministic branch name, derived from the dispatch key.
-
-    Deterministic so a second dispatch of the same item collides in git even
-    if the ledger is gone; domain-scoped so the same work order text in two
-    domains does not.
+def branch_name_for(
+    entry: QueueEntry, *, domain_id: int, prefix: str = DEFAULT_BRANCH_PREFIX
+) -> str:
+    """Deterministic (a re-dispatch collides in git even without the ledger)
+    and domain-scoped (the same text in two domains does not).
     """
     return f"{prefix}/d{domain_id}-{entry.key[:12]}"
 
 
-def author_context_for(entry: QueueEntry, *, domain_name: str) -> dict:
-    """The environment a command backend needs to author THIS item.
-
-    Standing travels with it: a backend that can see the position also knows
-    the item was ranked, not self-nominated. The work order body is not in
-    here — the backend reads it from the queue, and env is not a transport
-    for a document.
+def author_context_for(
+    entry: QueueEntry, *, domain_name: str, dispatch_id: int | None = None
+) -> dict:
+    """Env for a command backend; carries the standing but not the work order
+    body (the backend reads that from the queue).
     """
-    return {
+    context = {
         "WORKORDER_DOMAIN": domain_name,
         "WORKORDER_KEY": entry.key,
         "WORKORDER_ITEM_ID": entry.item_id,
@@ -814,10 +902,101 @@ def author_context_for(entry: QueueEntry, *, domain_name: str) -> dict:
         "WORKORDER_POINTS": str(entry.points),
         "WORKORDER_PLAYED": str(entry.played),
     }
+    if dispatch_id is not None:
+        context["WORKORDER_DISPATCH_ID"] = str(dispatch_id)
+    return context
 
 
-def _record_of(entry: QueueEntry, *, outcome: str, destination: Optional[str] = None,
-               **fields) -> DispatchRecord:
+def _rev(repo_path: str, ref: str) -> str:
+    from bin import branch_author
+
+    return branch_author._git(repo_path, "rev-parse", "--verify", f"{ref}^{{commit}}")
+
+
+def _recorded_authorship(
+    repo_path: str, branch_name: str, base_ref: str
+) -> dict | None:
+    """Return complete authoring left between DB registration and resolution."""
+    resolved_repo = str(Path(repo_path).resolve())
+    with dbutil.connect() as conn:
+        row = conn.execute(
+            "SELECT f.id AS fix_branch_id,f.base_sha,f.head_sha,f.patch_digest,"
+            "a.id AS authoring_id,a.backend,a.base_sha AS authored_base,"
+            "a.head_sha AS authored_head,a.patch_digest AS authored_patch,"
+            "a.author_attempt_id,aa.ordinal AS author_attempt_ordinal,"
+            "aa.dispatch_id AS author_dispatch_id,"
+            "aa.author_context_digest,e.kind AS author_attempt_outcome "
+            "FROM fix_branch f LEFT JOIN branch_authoring a "
+            "ON a.fix_branch_id=f.id "
+            "LEFT JOIN branch_author_attempt aa ON aa.id=a.author_attempt_id "
+            "LEFT JOIN branch_author_attempt_event e ON e.attempt_id=aa.id "
+            "WHERE f.repo_path=? AND f.branch_name=? "
+            "ORDER BY a.id DESC LIMIT 1",
+            (resolved_repo, branch_name),
+        ).fetchone()
+    if row is None:
+        return None
+    if row["authoring_id"] is None:
+        raise AuthoringError(
+            f"recovered branch {branch_name!r} has fix_branch provenance but "
+            "no branch_authoring row; preserving it for inspection"
+        )
+    if (
+        row["base_sha"] != row["authored_base"]
+        or row["head_sha"] != row["authored_head"]
+        or row["patch_digest"] != row["authored_patch"]
+    ):
+        raise AuthoringError(
+            f"recovered branch {branch_name!r} has disagreeing fix_branch and "
+            "branch_authoring provenance; preserving it for inspection"
+        )
+    if row["author_attempt_id"] is None or row["author_attempt_outcome"] != "candidate":
+        raise AuthoringError(
+            f"recovered branch {branch_name!r} has no exact producing author "
+            "attempt; preserving it for inspection"
+        )
+    if row["base_sha"] != _rev(repo_path, base_ref) or row["head_sha"] != _rev(
+        repo_path, f"refs/heads/{branch_name}"
+    ):
+        raise AuthoringError(
+            f"recovered branch {branch_name!r} no longer matches its requested "
+            "base and recorded head; preserving it for inspection"
+        )
+    return dict(row)
+
+
+def _prepare_recovered_branch(repo_path: str, base_ref: str, branch_name: str) -> None:
+    """Remove only a provably empty interrupted branch; preserve real work."""
+    from bin import branch_author, fix_branches
+
+    if not branch_author._branch_exists(repo_path, branch_name):
+        return
+    if _rev(repo_path, f"refs/heads/{branch_name}") != _rev(repo_path, base_ref):
+        raise AuthoringError(
+            f"interrupted branch {branch_name!r} contains unrecorded commits; "
+            "preserving it for inspection instead of overwriting author work"
+        )
+    with fix_branches.branch_ref_lock(repo_path):
+        # Re-prove emptiness after taking the same lock used by branch creation
+        # and repair CAS. The optimistic check above is only an early exit.
+        if _rev(repo_path, f"refs/heads/{branch_name}") != _rev(repo_path, base_ref):
+            raise AuthoringError(
+                f"interrupted branch {branch_name!r} changed before cleanup; "
+                "preserving it for inspection instead of deleting author work"
+            )
+        branch_author._git(repo_path, "worktree", "prune")
+        try:
+            branch_author._git(repo_path, "branch", "-D", branch_name)
+        except ValueError as exc:
+            raise AuthoringError(
+                f"interrupted empty branch {branch_name!r} is still attached to a "
+                f"worktree; preserving it for inspection ({exc})"
+            ) from None
+
+
+def _record_of(
+    entry: QueueEntry, *, outcome: str, destination: str | None = None, **fields
+) -> DispatchRecord:
     return DispatchRecord(
         key=entry.key,
         item_id=entry.item_id,
@@ -830,21 +1009,37 @@ def _record_of(entry: QueueEntry, *, outcome: str, destination: Optional[str] = 
     )
 
 
-def _require_repo_for(entries: list[QueueEntry], repo_path: Optional[str],
-                      base_ref: str) -> None:
-    """Refuse a run that cannot finish, BEFORE it claims anything.
+def _settle(
+    records: list[DispatchRecord],
+    entry: QueueEntry,
+    branch: str,
+    dispatch_id: int,
+    outcome: str,
+    *,
+    human: bool = False,
+    **fields,
+) -> None:
+    """Resolve the claim and record it; ``human`` routes the record."""
+    _resolve(dispatch_id, outcome=outcome, **fields)
+    records.append(
+        _record_of(
+            entry,
+            outcome=outcome,
+            destination=DEST_HUMAN_QUEUE if human else None,
+            branch_name=branch,
+            dispatch_id=dispatch_id,
+            **fields,
+        )
+    )
 
-    The old check sat inside the loop, so a table whose first items route to
-    a person claimed them, authored nothing, and then aborted on the first
-    authorable item — leaving a half-dispatched domain behind. It also
-    suggested raising ``min_played`` or ``limit`` to dodge the problem, which
-    neither flag does: ``limit`` takes the TOP of the table, where the
-    authorable items are, and ``min_played`` filters on comparisons, not on
-    work type.
 
-    A repo that is not a repo, and a base ref that names no commit, are the
-    same class of mistake and are refused here for the same reason: they
-    cannot fail on ONE item, only on every one of them.
+def _require_repo_for(
+    entries: list[QueueEntry], repo_path: str | None, base_ref: str
+) -> None:
+    """Refuse BEFORE claiming anything: a missing repo, a non-repo, or a base
+    ref naming no commit fails every item, not one, and checking inside the
+    loop left half-dispatched domains. Neither ``min_played`` nor ``limit``
+    dodges this.
     """
     authorable = [e for e in entries if e.destination == DEST_BRANCH_AUTHOR]
     if not authorable:
@@ -857,11 +1052,8 @@ def _require_repo_for(entries: list[QueueEntry], repo_path: Optional[str],
             "Nothing was claimed: a run that cannot author is refused before "
             "it takes any item off the queue"
         )
-    from bin import branch_author
-
     try:
-        branch_author._git(repo_path, "rev-parse", "--verify",
-                           f"{base_ref}^{{commit}}")
+        _rev(repo_path, base_ref)
     except ValueError as exc:
         raise ValueError(
             f"cannot author from {base_ref!r} in {repo_path!r} ({exc}); "
@@ -870,69 +1062,75 @@ def _require_repo_for(entries: list[QueueEntry], repo_path: Optional[str],
 
 
 def run_exit_code(records: list[DispatchRecord]) -> int:
-    """0 unless the run authored NOTHING and failed at something.
-
-    A single failure among authored branches is not a failed run — the rest
-    of the table is already settled and was dispatched. A run where every
-    attempt to author failed is, and exiting 0 on it hides a broken backend
-    from whatever scheduled the run.
+    """0 unless the run authored NOTHING and failed at something; one failure
+    among authored branches is not a failed run.
     """
-    failed = [r for r in records if r.outcome == OUTCOME_FAILED]
-    if failed and not any(r.outcome == OUTCOME_AUTHORED for r in records):
-        return 1
-    return 0
+    outcomes = {r.outcome for r in records}
+    return int(OUTCOME_FAILED in outcomes and OUTCOME_AUTHORED not in outcomes)
 
 
-def dispatch_domain(
+def _dispatch_domain_unlocked(
     domain,
     *,
-    repo_path: Optional[str] = None,
+    repo_path: str | None = None,
     base_ref: str = "HEAD",
     backend: str = "fixture",
-    backend_config: Optional[dict] = None,
-    backend_config_for: Optional[Callable[[QueueEntry], dict]] = None,
-    rubric: Optional[str] = None,
+    backend_config: dict | None = None,
+    backend_config_for: Callable[[QueueEntry], dict] | None = None,
+    rubric: str | None = None,
     min_played: int = MIN_PLAYED_FOR_A_POSITION,
-    limit: Optional[int] = None,
+    limit: int | None = None,
     branch_prefix: str = DEFAULT_BRANCH_PREFIX,
     allow_unresolved: bool = False,
+    recover_unresolved: bool = False,
+    recovery_source: str = "campaign-automation-worker",
+    selected_entries: list[QueueEntry] | None = None,
+    on_dispatch: Callable[[QueueEntry, int, str], None] | None = None,
 ) -> list[DispatchRecord]:
-    """Hand every settled item of ``domain`` to its destination, best first.
-
-    Returns one DispatchRecord per queue entry, in standings order. The
-    handoff STOPS at authoring: validation and shipping are separate beats
-    with their own gates, and nothing here calls them.
-
-    Every item is CLAIMED before its backend runs, and the claim transaction
-    re-reads the pool, so the answer for one item is one of five: authored,
-    routed-to-human, failed, already-dispatched (another claim holds the
-    key), or discarded-since-queued (a judge ejected it while this run was
-    working on the items above it).
-
-    Refuses BEFORE the loop, having claimed nothing, when the run could not
-    finish anyway: an authorable item with no repo to author into, a repo
-    that is not a repo, or a base ref that names no commit.
-
-    ``backend_config_for`` overrides ``backend_config`` per item, which is
-    how a real coding-agent backend gets item-specific instructions.
+    """Hand every settled item of ``domain`` to its destination, best first;
+    one DispatchRecord per queue entry in standings order. Stops at
+    authoring (validation and shipping are separate beats). Each item is
+    CLAIMED before its backend runs, so the answer is one of: authored,
+    routed-to-human, failed, already-dispatched, discarded-since-queued.
+    Refuses before the loop when the run could not finish (see
+    :func:`_require_repo_for`). ``backend_config_for`` overrides
+    ``backend_config`` per item.
     """
     from bin import branch_author
 
     init()
     domain_id, domain_name, pool = _load(domain, rubric)
-    entries = queue_from_pool(
-        pool,
-        pool_id=pool_id_for(domain_id, pool),
-        min_played=min_played,
-        limit=limit,
-    )
+    if selected_entries is None:
+        entries = queue_from_pool(
+            pool,
+            pool_id=pool_id_for(domain_id, pool),
+            min_played=min_played,
+            limit=limit,
+        )
+    else:
+        if limit is not None:
+            raise ValueError("selected dispatch cannot also specify a standings limit")
+        entries = list(selected_entries)
+        if not entries or any(not isinstance(entry, QueueEntry) for entry in entries):
+            raise ValueError("selected dispatch requires QueueEntry values")
+        if len({entry.item_id for entry in entries}) != len(entries):
+            raise ValueError("selected dispatch contains duplicate item identities")
+        for entry in entries:
+            item = pool.items.get(entry.item_id)
+            if item is None or dispatch_key(item.content) != entry.key:
+                raise RuntimeError(
+                    "selected dispatch payload no longer matches its immutable snapshot"
+                )
     _require_repo_for(entries, repo_path, base_ref)
+    if recover_unresolved and selected_entries is None:
+        entries = _recovery_first_entries(domain_id, entries)
     records: list[DispatchRecord] = []
 
     for entry in entries:
         branch = (
             branch_name_for(entry, domain_id=domain_id, prefix=branch_prefix)
-            if entry.destination == DEST_BRANCH_AUTHOR else ""
+            if entry.destination == DEST_BRANCH_AUTHOR
+            else ""
         )
         claim = _claim(
             domain_id,
@@ -940,13 +1138,43 @@ def dispatch_domain(
             rubric=rubric,
             branch_name=branch,
             workorder_ref=entry.item_id,
+            recover_unresolved=recover_unresolved,
+            recovery_source=recovery_source,
         )
+        exact_dispatch_id = claim.dispatch_id if selected_entries is not None else None
+        if exact_dispatch_id is not None and on_dispatch is not None:
+            # Bind the exact durable claim before a backend starts. If the
+            # callback dies, the open claim itself remains recoverable.
+            on_dispatch(entry, int(exact_dispatch_id), claim.status)
         if claim.status != OUTCOME_CLAIMED:
             records.append(
-                _record_of(entry, outcome=claim.status, detail=claim.detail)
+                _record_of(
+                    entry,
+                    outcome=claim.status,
+                    detail=claim.detail,
+                    dispatch_id=exact_dispatch_id,
+                )
             )
             continue
         dispatch_id = claim.dispatch_id
+        settle = partial(_settle, records, entry, branch, dispatch_id)
+
+        # An archived refusal is authoritative: the earlier failed attempt was
+        # a false premise, not a retryable backend fault, so this fresh claim
+        # goes to the same human queue before a VM consumes another attempt.
+        prior_refusals = branch_author.refusals(entry.item_id)
+        if prior_refusals:
+            prior = prior_refusals[-1]
+            settle(
+                OUTCOME_ROUTED_TO_HUMAN,
+                human=True,
+                refusal_id=int(prior["id"]),
+                detail=(
+                    f"previously routed to human by refusal {prior['id']}: "
+                    f"{prior['detail']}"
+                ),
+            )
+            continue
 
         if entry.destination == DEST_HUMAN_QUEUE:
             refusal_id = branch_author.route_to_human(
@@ -957,13 +1185,10 @@ def dispatch_domain(
                     "not a mechanically authorable work type"
                 ),
             )
-            detail = f"work_type {entry.work_type or '(undeclared)'}"
-            _resolve(dispatch_id, outcome=OUTCOME_ROUTED_TO_HUMAN,
-                     refusal_id=refusal_id, detail=detail)
-            records.append(
-                _record_of(entry, outcome=OUTCOME_ROUTED_TO_HUMAN,
-                           detail=detail, refusal_id=refusal_id,
-                           dispatch_id=dispatch_id)
+            settle(
+                OUTCOME_ROUTED_TO_HUMAN,
+                refusal_id=refusal_id,
+                detail=f"work_type {entry.work_type or '(undeclared)'}",
             )
             continue
 
@@ -973,93 +1198,172 @@ def dispatch_domain(
             "for callers that carry none, and an investigation handed to a "
             "backend does not fail — it produces an empty commit"
         )
-        config = (backend_config_for(entry) if backend_config_for is not None
-                  else (backend_config or {}))
+        config = (
+            backend_config_for(entry)
+            if backend_config_for is not None
+            else (backend_config or {})
+        )
         try:
-            authored = branch_author.author_branch(
-                repo_path,
-                base_ref=base_ref,
-                branch_name=branch,
-                backend=backend,
-                backend_config=config,
-                workorder_ref=entry.item_id,
-                work_type=entry.work_type,
-                allow_unresolved=allow_unresolved,
-                author_context=author_context_for(entry, domain_name=domain_name),
+            authored = (
+                _recorded_authorship(repo_path, branch, base_ref)
+                if claim.recovered
+                else None
             )
+            if authored is None:
+                if (
+                    claim.recovered
+                    and branch_author.get_author_transition(repo_path, branch) is None
+                ):
+                    # Only pre-transition versions can leave a bare empty ref.
+                    _prepare_recovered_branch(repo_path, base_ref, branch)
+                authored = branch_author.author_branch(
+                    repo_path,
+                    base_ref=base_ref,
+                    branch_name=branch,
+                    backend=backend,
+                    backend_config=config,
+                    workorder_files=entry.workorder_files,
+                    workorder_ref=entry.item_id,
+                    work_type=entry.work_type,
+                    allow_unresolved=allow_unresolved,
+                    author_context=author_context_for(
+                        entry, domain_name=domain_name, dispatch_id=dispatch_id
+                    ),
+                )
         except NotAuthorable as exc:
-            _resolve(dispatch_id, outcome=OUTCOME_ROUTED_TO_HUMAN,
-                     refusal_id=exc.refusal_id, detail=str(exc))
-            records.append(
-                _record_of(entry, outcome=OUTCOME_ROUTED_TO_HUMAN,
-                           destination=DEST_HUMAN_QUEUE, detail=str(exc),
-                           branch_name=branch, refusal_id=exc.refusal_id,
-                           dispatch_id=dispatch_id)
+            settle(
+                OUTCOME_ROUTED_TO_HUMAN,
+                human=True,
+                refusal_id=exc.refusal_id,
+                detail=str(exc),
+            )
+            continue
+        except WorkOrderRefused as exc:
+            detail = f"backend refuted the work-order contract: {exc}"
+            refusal_id = exc.refusal_id
+            if refusal_id is None:
+                refusal_id = branch_author.route_to_human(
+                    entry.work_type,
+                    workorder_ref=entry.item_id,
+                    repo_path=repo_path,
+                    branch_name=branch,
+                    detail=detail,
+                )
+            settle(
+                OUTCOME_ROUTED_TO_HUMAN,
+                human=True,
+                refusal_id=refusal_id,
+                detail=detail,
             )
             continue
         except (AuthoringError, ValueError) as exc:
-            detail = f"{type(exc).__name__}: {exc}"
-            _resolve(dispatch_id, outcome=OUTCOME_FAILED, detail=detail)
-            records.append(
-                _record_of(entry, outcome=OUTCOME_FAILED, detail=detail,
-                           branch_name=branch, dispatch_id=dispatch_id)
-            )
+            transition = branch_author.get_author_transition(repo_path, branch)
+            if transition is not None and transition["terminal_kind"] is None:
+                attempts = branch_author.author_attempts(int(transition["id"]))
+                if attempts and attempts[-1]["terminal_kind"] in (None, "candidate"):
+                    # The backend intent or candidate is still durable. Resolving this
+                    # dispatch as failed would force a new dispatch id that the exact
+                    # open attempt must reject. Keep the claim for same-id recovery.
+                    raise
+            settle(OUTCOME_FAILED, detail=f"{type(exc).__name__}: {exc}")
+            if claim.recovered:
+                break
             continue
 
         detail = f"{authored['base_sha'][:12]}..{authored['head_sha'][:12]}"
-        _resolve(dispatch_id, outcome=OUTCOME_AUTHORED,
-                 fix_branch_id=authored["fix_branch_id"],
-                 authoring_id=authored["authoring_id"], detail=detail)
-        records.append(
-            _record_of(entry, outcome=OUTCOME_AUTHORED, detail=detail,
-                       branch_name=branch,
-                       fix_branch_id=authored["fix_branch_id"],
-                       authoring_id=authored["authoring_id"],
-                       dispatch_id=dispatch_id)
+        if claim.recovered:
+            detail += " (recovered claim)"
+        settle(
+            OUTCOME_AUTHORED,
+            fix_branch_id=authored["fix_branch_id"],
+            authoring_id=authored["authoring_id"],
+            author_attempt_id=authored["author_attempt_id"],
+            author_attempt_ordinal=authored["author_attempt_ordinal"],
+            author_dispatch_id=int(authored["author_dispatch_id"]),
+            author_context_digest=authored["author_context_digest"],
+            detail=detail,
         )
     return records
 
 
-def _print(obj: Any) -> None:
-    print(json.dumps(obj, indent=2, default=str))
+def dispatch_domain(domain, **kwargs) -> list[DispatchRecord]:
+    """Dispatch settled items (see :func:`_dispatch_domain_unlocked` for the
+    keywords). Normal callers never reuse an existing claim;
+    ``recover_unresolved`` (the singleton unattended worker) holds the domain
+    lease for the serial run, reuses only an exact unresolved row, and
+    appends a recovery event.
+    """
+    init()
+    with _domain_dispatch_lock(_resolve_domain(domain)[0]):
+        return _dispatch_domain_unlocked(domain, **kwargs)
 
 
-def main(argv: Optional[list[str]] = None) -> int:
-    p = argparse.ArgumentParser(
-        prog="dispatch.py", description=__doc__.splitlines()[0]
+def dispatch_selected(
+    domain, entries: list[QueueEntry], **kwargs
+) -> list[DispatchRecord]:
+    """Dispatch exactly an already-persisted standings selection.
+
+    This never substitutes a later top-N slice. ``on_dispatch`` runs after the
+    durable claim and before routing or authoring, so a coordinator can bind
+    ownership crash-safely. Existing successful claims carry their exact id;
+    failed attempts remain retryable and receive a new append-only row.
+    """
+    if "selected_entries" in kwargs or "limit" in kwargs:
+        raise TypeError(
+            "dispatch_selected owns selected_entries and does not accept limit"
+        )
+    init()
+    with _domain_dispatch_lock(_resolve_domain(domain)[0]):
+        return _dispatch_domain_unlocked(
+            domain, selected_entries=list(entries), **kwargs
+        )
+
+
+def main(argv: list[str] | None = None) -> int:
+    rubric, limit = ("--rubric", {}), ("--limit", {"type": int})
+    min_played = ("--min-played", {"type": int, "default": MIN_PLAYED_FOR_A_POSITION})
+    p = subcommands(
+        __doc__.splitlines()[0],
+        [
+            (
+                "queue",
+                ["--domain", rubric, limit, min_played],
+                "the settled items, in standings order",
+            ),
+            (
+                "run",
+                [
+                    "--domain",
+                    ("--repo", {}),
+                    ("--base-ref", {"default": "HEAD"}),
+                    ("--backend", {"default": "fixture"}),
+                    ("--backend-config", {"help": "JSON file for the backend"}),
+                    rubric,
+                    limit,
+                    min_played,
+                    ("--branch-prefix", {"default": DEFAULT_BRANCH_PREFIX}),
+                    ("--allow-unresolved", {"action": "store_true"}),
+                ],
+                "dispatch the settled items",
+            ),
+            ("log", [("--domain", {})], "the dispatch ledger for a domain"),
+        ],
+        prog="dispatch.py",
     )
-    sub = p.add_subparsers(dest="cmd", required=True)
-
-    sp = sub.add_parser("queue", help="the settled items, in standings order")
-    sp.add_argument("--domain", required=True)
-    sp.add_argument("--rubric")
-    sp.add_argument("--limit", type=int)
-    sp.add_argument("--min-played", type=int, default=MIN_PLAYED_FOR_A_POSITION)
-
-    sp = sub.add_parser("run", help="dispatch the settled items")
-    sp.add_argument("--domain", required=True)
-    sp.add_argument("--repo")
-    sp.add_argument("--base-ref", default="HEAD")
-    sp.add_argument("--backend", default="fixture")
-    sp.add_argument("--backend-config", help="JSON file for the backend")
-    sp.add_argument("--rubric")
-    sp.add_argument("--limit", type=int)
-    sp.add_argument("--min-played", type=int, default=MIN_PLAYED_FOR_A_POSITION)
-    sp.add_argument("--branch-prefix", default=DEFAULT_BRANCH_PREFIX)
-    sp.add_argument("--allow-unresolved", action="store_true")
-
-    sp = sub.add_parser("log", help="the dispatch ledger for a domain")
-    sp.add_argument("--domain")
-
     args = p.parse_args(argv)
     try:
         if args.cmd == "queue":
-            _print([
-                e.to_dict() for e in queue(
-                    args.domain, rubric=args.rubric, limit=args.limit,
-                    min_played=args.min_played,
-                )
-            ])
+            dbutil.print_json(
+                [
+                    e.to_dict()
+                    for e in queue(
+                        args.domain,
+                        rubric=args.rubric,
+                        limit=args.limit,
+                        min_played=args.min_played,
+                    )
+                ]
+            )
         elif args.cmd == "run":
             config = {}
             if args.backend_config:
@@ -1077,18 +1381,23 @@ def main(argv: Optional[list[str]] = None) -> int:
                 branch_prefix=args.branch_prefix,
                 allow_unresolved=args.allow_unresolved,
             )
-            _print([r.to_dict() for r in records])
+            dbutil.print_json([r.to_dict() for r in records])
             code = run_exit_code(records)
             if code:
                 for record in records:
                     if record.outcome == OUTCOME_FAILED:
-                        print(f"failed: rank {record.rank} {record.title}: "
-                              f"{record.detail}", file=sys.stderr)
-                print("error: nothing was authored and every attempt failed",
-                      file=sys.stderr)
+                        print(
+                            f"failed: rank {record.rank} {record.title}: "
+                            f"{record.detail}",
+                            file=sys.stderr,
+                        )
+                print(
+                    "error: nothing was authored and every attempt failed",
+                    file=sys.stderr,
+                )
             return code
         elif args.cmd == "log":
-            _print(dispatched(args.domain))
+            dbutil.print_json(dispatched(args.domain))
     except (ValueError, LookupError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

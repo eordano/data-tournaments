@@ -1,9 +1,8 @@
 """Shared corpus traversal helpers for domain drafting and card generation."""
 from __future__ import annotations
 
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Iterator
-
 
 DEFAULT_IGNORED_DIRS = {
     ".claude",
@@ -37,13 +36,8 @@ def split_globs(value: str) -> list[str]:
 
 
 def iter_filesystem_paths(source: dict) -> Iterator[Path]:
-    """Yield unique, readable-sized files matching a filesystem source.
-
-    Generated/dependency directories are excluded by default so a recursive
-    code glob fans out the project's authored source rather than vendored or
-    build output. Domains can override ``ignored_dirs`` and
-    ``max_file_bytes`` in their corpus_source JSON.
-    """
+    """Unique, size-bounded files for a filesystem source; generated/dependency dirs are
+    excluded unless corpus_source JSON overrides ``ignored_dirs``/``max_file_bytes``."""
     root = Path(source["root"])
     ignored = set(source.get("ignored_dirs", DEFAULT_IGNORED_DIRS))
     max_bytes = int(source.get("max_file_bytes") or 512_000)

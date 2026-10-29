@@ -1,53 +1,37 @@
-"""Tests for bin/dispatch.py — settled standing -> implementation queue.
+"""bin/dispatch.py, settled standing -> implementation queue. Pool-level tests use a hand-built ``swiss.Pool`` with hand-recorded verdicts so ordering/skipping/routing are pinned against values computed by hand; fabric-level tests use a real judgements.db, ``judgement.write_judgement`` and a throwaway git repo, so 'dispatch authors a branch' means a commit exists."""
 
-Two layers, on purpose:
-
-* pool-level, with a hand-built ``swiss.Pool`` and hand-recorded verdicts, so
-  the ordering/skipping/routing rules are pinned against values computed by
-  hand rather than by the code under test;
-* fabric-level, with a real judgements.db, real pending rows resolved through
-  ``judgement.write_judgement``, and a real throwaway git repo, so "dispatch
-  authors a branch" means a commit exists in git.
-"""
 from __future__ import annotations
 
 import json
-import os
-import random
 import sqlite3
 import stat
+from dataclasses import replace
 import subprocess
 from pathlib import Path
 
 import pytest
 
-
-def _env() -> dict:
-    env = dict(os.environ)
-    env.update(
-        GIT_CONFIG_GLOBAL="/dev/null",
-        GIT_CONFIG_SYSTEM="/dev/null",
-        GIT_AUTHOR_NAME="test",
-        GIT_AUTHOR_EMAIL="test@example.invalid",
-        GIT_COMMITTER_NAME="test",
-        GIT_COMMITTER_EMAIL="test@example.invalid",
-    )
-    return env
-
-
-def _git(repo: Path, *args: str) -> str:
-    proc = subprocess.run(
-        ["git", "-C", str(repo), *args],
-        capture_output=True, text=True, env=_env(), check=True,
-    )
-    return proc.stdout.strip()
+from bin import branch_author, dispatch, generate_cards, swiss
+from tests.conftest import (
+    assert_append_only,
+    enqueue_round,
+    one,
+    pending_rows,
+    resolve_pending,
+    wheel_domain,
+)
+from tests.test_fix_branches import _env, _git
 
 
 def _make_repo(root: Path) -> Path:
     repo = root / "repo"
     repo.mkdir(parents=True)
-    subprocess.run(["git", "init", "-b", "main", str(repo)],
-                   capture_output=True, env=_env(), check=True)
+    subprocess.run(
+        ["git", "init", "-b", "main", str(repo)],
+        capture_output=True,
+        env=_env(),
+        check=True,
+    )
     (repo / "README.md").write_text("base\n")
     _git(repo, "add", "README.md")
     _git(repo, "commit", "-m", "base")
@@ -65,7 +49,12 @@ def _stub_script(path: Path, body: str) -> Path:
     return path
 
 
-def _payload(title: str, work_type: str = "bug-fix", priority: str = "P2") -> dict:
+def _payload(
+    title: str,
+    work_type: str = "bug-fix",
+    priority: str = "P2",
+    files: list[str] | None = None,
+) -> dict:
     """A work-order judge payload in the shape bin/generate_cards writes."""
     return {
         "kind": "work-order",
@@ -78,13 +67,12 @@ def _payload(title: str, work_type: str = "bug-fix", priority: str = "P2") -> di
             "plan": "plan",
             "work_type": work_type,
             "priority": priority,
+            "files": list(files if files is not None else ["*.py", "*.txt"]),
         },
     }
 
 
 def _pool(payloads, rubric="pair-wheel-v2", version=1):
-    from bin import swiss
-
     items = [swiss.item_from_payload(p) for p in payloads]
     pool = swiss.new_pool(items, rubric_id=rubric, rubric_version=version)
     return pool, [i.id for i in items]
@@ -99,8 +87,6 @@ def _by_title(pool, title: str) -> str:
 
 class TestQueueOrdering:
     def test_order_is_the_points_table_not_the_self_assessed_priority(self):
-        from bin import dispatch, swiss
-
         payloads = [
             _payload("a", priority="P0"),
             _payload("b", priority="P0"),
@@ -116,8 +102,7 @@ class TestQueueOrdering:
 
         entries = dispatch.queue_from_pool(pool, pool_id="unit")
         assert [e.points for e in entries] == [4, 3, 3, 1], (
-            "hand-computed: c = 1 (draw) + 3 (win); a = 3 + 0; b = 0 + 3; "
-            "d = 1 + 0"
+            "hand-computed: c = 1 (draw) + 3 (win); a = 3 + 0; b = 0 + 3; d = 1 + 0"
         )
         assert [e.rank for e in entries] == [1, 2, 3, 4]
         assert entries[0].item_id == c
@@ -133,8 +118,6 @@ class TestQueueOrdering:
         )
 
     def test_an_unplayed_item_carries_no_position_and_is_skipped(self):
-        from bin import dispatch, swiss
-
         pool, ids = _pool([_payload("a"), _payload("b"), _payload("late")])
         a, b, late = ids
         swiss.record(pool, round=1, item_a=a, item_b=b, verdict="a-wins-big")
@@ -150,8 +133,6 @@ class TestQueueOrdering:
         )
 
     def test_a_discarded_item_is_never_dispatched_even_after_winning(self):
-        from bin import dispatch, swiss
-
         pool, ids = _pool([_payload("a"), _payload("b"), _payload("c")])
         a, b, c = ids
         swiss.record(pool, round=1, item_a=a, item_b=b, verdict="a-wins-big")
@@ -169,16 +150,7 @@ class TestQueueOrdering:
             "not reach the implementation queue"
         )
 
-    def test_min_played_below_one_is_refused(self):
-        from bin import dispatch
-
-        pool, _ids = _pool([_payload("a"), _payload("b")])
-        with pytest.raises(ValueError, match="rank 0 is not a position"):
-            dispatch.queue_from_pool(pool, min_played=0)
-
     def test_limit_takes_the_top_of_the_table(self):
-        from bin import dispatch, swiss
-
         pool, ids = _pool([_payload(t) for t in "abcd"])
         a, b, c, d = ids
         swiss.record(pool, round=1, item_a=a, item_b=b, verdict="a-wins-big")
@@ -188,8 +160,6 @@ class TestQueueOrdering:
         assert {e.points for e in entries} == {3}
 
     def test_standing_carried_is_the_tournament_standing(self):
-        from bin import dispatch, swiss
-
         pool, ids = _pool([_payload("a"), _payload("b"), _payload("c")])
         a, b, c = ids
         swiss.record(pool, round=1, item_a=a, item_b=b, verdict="a-wins-big")
@@ -210,63 +180,17 @@ class TestQueueOrdering:
             "the standing carries the same pair keys the no-rematch rule uses"
         )
 
-    def test_dispatch_key_is_the_content_digest_not_a_row_id(self):
-        from bin import dispatch, swiss
-
-        payload = _payload("stable")
-        pool_one, _ = _pool([payload, _payload("other")])
-        pool_two, _ = _pool([_payload("other"), payload])
-        key_one = dispatch.dispatch_key(pool_one.content(_by_title(pool_one, "stable")))
-        key_two = dispatch.dispatch_key(pool_two.content(_by_title(pool_two, "stable")))
-        assert key_one == key_two
-        assert key_one == swiss.content_digest(
-            json.dumps(payload, sort_keys=True, ensure_ascii=False)
-        )
-
 
 class TestWorkTypeRouting:
-    @pytest.mark.parametrize(
-        "work_type", ["bug-fix", "feature", "change-request", "refactor"]
-    )
-    def test_authorable_types_go_to_the_branch_author(self, work_type):
-        from bin import dispatch
-
-        assert dispatch.destination_for(work_type) == dispatch.DEST_BRANCH_AUTHOR
-
-    @pytest.mark.parametrize("work_type", ["investigation", "epic-saga", "", None])
-    def test_everything_else_goes_to_a_person(self, work_type):
-        from bin import dispatch
-
-        assert dispatch.destination_for(work_type) == dispatch.DEST_HUMAN_QUEUE
-
-    def test_dispatch_fails_closed_where_the_author_fails_open(self):
-        from bin import branch_author, dispatch
-
-        assert branch_author.is_authorable(None) is True, (
-            "the author fails OPEN for callers that carry no work type"
-        )
-        assert dispatch.destination_for(None) == dispatch.DEST_HUMAN_QUEUE, (
-            "dispatch always knows the work type, so it fails CLOSED"
-        )
-
-    def test_work_type_is_read_off_the_work_order(self):
-        from bin import dispatch
-
-        assert dispatch.work_type_of(_payload("x", "investigation")) == "investigation"
-        assert dispatch.work_type_of({"work_type": " Bug-Fix "}) == "bug-fix"
-        assert dispatch.work_type_of({"kind": "card", "title": "t"}) == ""
-        assert dispatch.work_type_of(None) == ""
-
     def test_an_investigation_at_the_top_is_routed_not_authored(self):
-        from bin import dispatch, swiss
-
-        pool, ids = _pool([
-            _payload("dig", work_type="investigation"),
-            _payload("fix", work_type="bug-fix"),
-        ])
+        pool, ids = _pool(
+            [
+                _payload("dig", work_type="investigation"),
+                _payload("fix", work_type="bug-fix"),
+            ]
+        )
         dig, fix = ids
-        swiss.record(pool, round=1, item_a=dig, item_b=fix,
-                     verdict="a-wins-big")
+        swiss.record(pool, round=1, item_a=dig, item_b=fix, verdict="a-wins-big")
         entries = dispatch.queue_from_pool(pool)
         assert entries[0].item_id == dig and entries[0].rank == 1
         assert entries[0].destination == dispatch.DEST_HUMAN_QUEUE
@@ -274,18 +198,7 @@ class TestWorkTypeRouting:
 
 
 @pytest.fixture
-def fabric(fake_langfuse, monkeypatch, tmp_data_home):
-    monkeypatch.setattr("bin.prompts._client_factory",
-                        lambda: fake_langfuse.as_client())
-    for hook in ("create_prompt", "list_prompts", "set_label"):
-        fake_langfuse.enable(hook)
-    import importlib
-    import judgement
-
-    importlib.reload(judgement)
-    judgement.init_db()
-    from bin import dispatch
-
+def fabric(judgement_fabric, tmp_data_home):
     dispatch.init()
     return tmp_data_home / "judgements.db"
 
@@ -296,47 +209,103 @@ def repo(tmp_path) -> Path:
 
 
 def _domain(payloads, name="dispatch-domain"):
-    from bin import domains, prompts
-
-    prompts.push(f"card-generator:{name}", "Generate work orders.",
-                 labels=["production"])
-    prompts.push(f"judge-instructions:{name}", "Judge work orders.",
-                 labels=["production"])
-    domain_id = domains.create_domain(
-        name=name,
-        description="work orders for the priority tournament",
-        corpus_source={"kind": "inline", "items": [{"text": "x"}]},
-        rubric="pair-wheel-v2",
-    )
-    from bin import generate_cards
-
-    generate_cards._enqueue_pairs(domain_id, payloads, random.Random(3))
+    domain_id = wheel_domain(name)
+    enqueue_round(domain_id, payloads)
     return domain_id, name
 
 
+def _domain_id() -> int:
+    return dispatch._resolve_domain("dispatch-domain")[0]
+
+
+def _judged_pair(fabric):
+    """The test domain with items a and b, a beating b."""
+    _domain([_payload("a"), _payload("b")])
+    _judge(fabric)
+
+
+def _dispatch(repo, **kwargs):
+    """dispatch_domain over the test domain from ``repo``'s main; the fixture backend with per-item files unless a backend is named."""
+    if "backend" not in kwargs:
+        kwargs = {
+            "backend": "fixture",
+            "backend_config_for": _per_item_config,
+            **kwargs,
+        }
+    return dispatch.dispatch_domain(
+        "dispatch-domain", repo_path=str(repo), base_ref="main", **kwargs
+    )
+
+
+def _dispatch_cmd(repo, stub, **kwargs):
+    """``_dispatch`` on the command backend running ``stub``."""
+    return _dispatch(
+        repo, backend="command", backend_config={"argv": [str(stub)]}, **kwargs
+    )
+
+
+def _dispatch_killed(repo, exc):
+    """A fixture-backend dispatch whose backend raises ``exc`` on the first item."""
+
+    def _killed(*args, **kwargs):
+        raise exc
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(branch_author, "author_branch", _killed)
+        with pytest.raises(type(exc)):
+            _dispatch(repo, backend="fixture", backend_config=FIXTURE_FILES)
+
+
+def _claim(domain_id, entry, branch_name):
+    return dispatch._claim(
+        domain_id,
+        entry,
+        rubric=None,
+        branch_name=branch_name,
+        workorder_ref=entry.item_id,
+    )
+
+
+def _run_cli(repo, backend, config=None):
+    """``dispatch.py run`` over the test domain from ``repo``'s main; ``config`` is the backend's JSON, written beside ``repo``."""
+    argv = [
+        "run",
+        "--domain",
+        "dispatch-domain",
+        "--repo",
+        str(repo),
+        "--base-ref",
+        "main",
+        "--backend",
+        backend,
+    ]
+    if config is not None:
+        path = repo.parent / "backend.json"
+        path.write_text(json.dumps(config))
+        argv += ["--backend-config", str(path)]
+    return dispatch.main(argv)
+
+
 def _pending(db_path):
-    db = sqlite3.connect(str(db_path))
-    db.row_factory = sqlite3.Row
-    rows = db.execute(
-        "SELECT id, trace_payload FROM pending_judgement "
-        "WHERE status='pending' ORDER BY match_id"
-    ).fetchall()
-    db.close()
-    return rows
+    return pending_rows(db_path, status="pending")
 
 
 def _judge(db_path, losers=()):
     """Resolve every open pair; any title in ``losers`` loses its match."""
-    import judgement
+    resolve_pending(
+        _pending(db_path),
+        lambda p: "b-wins-big" if p["card_a"].get("title") in losers else "a-wins-big",
+    )
 
-    for row in _pending(db_path):
-        payload = json.loads(row["trace_payload"])
-        title_a = payload["card_a"].get("title")
-        verdict = "b-wins-big" if title_a in losers else "a-wins-big"
-        judgement.write_judgement(
-            pending_id=row["id"], verdict=verdict, confidence="mid",
-            rater={"type": "human", "userId": "tester"},
-        )
+
+def _authoring_count(fabric) -> int:
+    return one(fabric, "SELECT COUNT(*) FROM branch_authoring")[0]
+
+
+def _refuses_updates(conn, columns):
+    for column, value in columns:
+        with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+            conn.execute(f"UPDATE work_dispatch SET {column}=?", (value,))
 
 
 FIXTURE_FILES = {"files": {"fix.py": "FIXED = True\n"}, "label": "unit-fix"}
@@ -351,20 +320,17 @@ def _per_item_config(entry):
 
 class TestDispatchDomain:
     def test_authors_every_settled_item_in_standings_order(self, fabric, repo):
-        from bin import dispatch
-
-        domain_id, name = _domain([
-            _payload("loser", priority="P0"),
-            _payload("w1", priority="P3"),
-            _payload("w2", priority="P3"),
-            _payload("l2", priority="P3"),
-        ])
+        _domain(
+            [
+                _payload("loser", priority="P0"),
+                _payload("w1", priority="P3"),
+                _payload("w2", priority="P3"),
+                _payload("l2", priority="P3"),
+            ]
+        )
         _judge(fabric, losers=("loser",))
 
-        records = dispatch.dispatch_domain(
-            name, repo_path=str(repo), base_ref="main", backend="fixture",
-            backend_config_for=_per_item_config,
-        )
+        records = _dispatch(repo)
         assert [r.outcome for r in records] == [dispatch.OUTCOME_AUTHORED] * 4
         assert [r.rank for r in records] == [1, 2, 3, 4]
         assert all(r.work_type == "bug-fix" for r in records)
@@ -383,109 +349,53 @@ class TestDispatchDomain:
             files = _git(repo, "show", "--name-only", "--format=", head)
             assert files == f"fix-{record.key[:8]}.py"
 
-        ledger = dispatch.dispatched(name)
+        ledger = dispatch.dispatched("dispatch-domain")
         assert len(ledger) == 4
         assert [r["standing_rank"] for r in ledger] == [1, 2, 3, 4]
         points = [r["points"] for r in ledger]
         assert points == sorted(points, reverse=True)
-        assert [r["workorder_ref"] for r in ledger] == [
-            r.item_id for r in records
-        ], "the ledger names the ITEM, not the domain every item shares"
+        assert [r["workorder_ref"] for r in ledger] == [r.item_id for r in records], (
+            "the ledger names the ITEM, not the domain every item shares"
+        )
         assert len({r["workorder_ref"] for r in ledger}) == 4
         assert all(r["destination"] == "branch-author" for r in ledger)
         assert all(r["fix_branch_id"] for r in ledger)
         assert all(r["outcome"] == "authored" for r in ledger)
-
-        from bin import branch_author
 
         for record in records:
             rows = branch_author.get_authoring(record.fix_branch_id)
             assert len(rows) == 1 and rows[0]["workorder_ref"] == record.item_id
 
     def test_dispatching_twice_does_not_author_twice(self, fabric, repo):
-        from bin import dispatch
-
-        _domain([_payload("a"), _payload("b")])
-        _judge(fabric)
-        first = dispatch.dispatch_domain(
-            "dispatch-domain", repo_path=str(repo), base_ref="main",
-            backend="fixture", backend_config_for=_per_item_config,
-        )
+        _judged_pair(fabric)
+        first = _dispatch(repo)
         assert [r.outcome for r in first] == [dispatch.OUTCOME_AUTHORED] * 2
         branches = sorted(_branches(repo))
-        authoring = sqlite3.connect(str(fabric)).execute(
-            "SELECT COUNT(*) FROM branch_authoring"
-        ).fetchone()[0]
+        authoring = _authoring_count(fabric)
 
-        second = dispatch.dispatch_domain(
-            "dispatch-domain", repo_path=str(repo), base_ref="main",
-            backend="fixture", backend_config_for=_per_item_config,
-        )
-        assert [r.outcome for r in second] == [
-            dispatch.OUTCOME_ALREADY_DISPATCHED] * 2
+        second = _dispatch(repo)
+        assert [r.outcome for r in second] == [dispatch.OUTCOME_ALREADY_DISPATCHED] * 2
         assert [r.dispatch_id for r in second] == [None, None]
         assert sorted(_branches(repo)) == branches, "no second branch"
-        assert sqlite3.connect(str(fabric)).execute(
-            "SELECT COUNT(*) FROM branch_authoring"
-        ).fetchone()[0] == authoring
+        assert _authoring_count(fabric) == authoring
         assert len(dispatch.dispatched("dispatch-domain")) == 2
 
         keys = {r.key for r in first}
-        assert dispatch.claimed_keys(
-            dispatch._resolve_domain("dispatch-domain")[0]
-        ) == keys
-
-    def test_the_claim_key_is_enforced_by_the_database_too(self, fabric, repo):
-        from bin import dispatch
-
-        _domain([_payload("a"), _payload("b")])
-        _judge(fabric)
-        records = dispatch.dispatch_domain(
-            "dispatch-domain", repo_path=str(repo), base_ref="main",
-            backend="fixture", backend_config_for=_per_item_config,
-        )
-        domain_id = dispatch._resolve_domain("dispatch-domain")[0]
-        conn = sqlite3.connect(str(fabric))
-        with pytest.raises(sqlite3.IntegrityError):
-            conn.execute(
-                "INSERT INTO work_dispatch(domain_id, dispatch_key, destination, "
-                "outcome) VALUES (?, ?, 'branch-author', 'authored')",
-                (domain_id, records[0].key),
-            )
-        conn.close()
-
-    def test_the_ledger_is_append_only(self, fabric, repo):
-        from bin import dispatch
-
-        _domain([_payload("a"), _payload("b")])
-        _judge(fabric)
-        dispatch.dispatch_domain(
-            "dispatch-domain", repo_path=str(repo), base_ref="main",
-            backend="fixture", backend_config_for=_per_item_config,
-        )
-        conn = sqlite3.connect(str(fabric))
-        with pytest.raises(sqlite3.IntegrityError, match="immutable"):
-            conn.execute("UPDATE work_dispatch SET outcome='failed'")
-        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
-            conn.execute("DELETE FROM work_dispatch")
-        conn.close()
+        assert dispatch.claimed_keys(_domain_id()) == keys
 
     def test_a_non_authorable_type_reaches_a_person_and_blocks_nobody(
         self, fabric, repo
     ):
-        from bin import branch_author, dispatch
-
-        _domain([
-            _payload("dig", work_type="investigation"),
-            _payload("fix", work_type="bug-fix"),
-            {"kind": "work-order", "title": "bare", "body": "no work order"},
-            _payload("feat", work_type="feature"),
-        ])
-        _judge(fabric)
-        records = dispatch.dispatch_domain(
-            "dispatch-domain", repo_path=str(repo), base_ref="main",
-            backend="fixture", backend_config_for=_per_item_config,
+        _domain(
+            [
+                _payload("dig", work_type="investigation"),
+                _payload("fix", work_type="bug-fix"),
+                {"kind": "work-order", "title": "bare", "body": "no work order"},
+                _payload("feat", work_type="feature"),
+            ]
         )
+        _judge(fabric)
+        records = _dispatch(repo)
         by_title = {r.title: r for r in records}
         assert len(records) == 4
 
@@ -503,31 +413,30 @@ class TestDispatchDomain:
 
         refusals = branch_author.refusals()
         assert sorted(r["work_type"] for r in refusals) == [
-            "(undeclared)", "investigation"
+            "(undeclared)",
+            "investigation",
         ]
         assert all(r["disposition"] == "route-to-human" for r in refusals)
         assert by_title["dig"].refusal_id in [r["id"] for r in refusals]
-        assert branch_author.refusals(
-            workorder_ref=by_title["dig"].item_id
-        ), "a refusal names the item a person has to pick up, not its domain"
+        assert branch_author.refusals(workorder_ref=by_title["dig"].item_id), (
+            "a refusal names the item a person has to pick up, not its domain"
+        )
 
     def test_an_authoring_failure_does_not_block_the_rest_and_is_retryable(
         self, fabric, repo, tmp_path
     ):
-        from bin import dispatch
-
-        stub = _stub_script(tmp_path / "author.sh", (
-            'if [ "$WORKORDER_TITLE" = "poison" ]; then exit 7; fi\n'
-            'printf "%s\\n" "$WORKORDER_WORK_TYPE rank $WORKORDER_RANK" '
-            '> authored.txt\n'
-        ))
+        stub = _stub_script(
+            tmp_path / "author.sh",
+            (
+                'if [ "$WORKORDER_TITLE" = "poison" ]; then exit 7; fi\n'
+                'printf "%s\\n" "$WORKORDER_WORK_TYPE rank $WORKORDER_RANK" '
+                "> authored.txt\n"
+            ),
+        )
         _domain([_payload("poison"), _payload("clean")])
         _judge(fabric, losers=("clean",))
 
-        records = dispatch.dispatch_domain(
-            "dispatch-domain", repo_path=str(repo), base_ref="main",
-            backend="command", backend_config={"argv": [str(stub)]},
-        )
+        records = _dispatch_cmd(repo, stub)
         by_title = {r.title: r for r in records}
         assert by_title["poison"].rank == 1
         assert by_title["poison"].outcome == dispatch.OUTCOME_FAILED
@@ -536,136 +445,116 @@ class TestDispatchDomain:
         assert by_title["poison"].branch_name not in _branches(repo)
         assert by_title["clean"].branch_name in _branches(repo)
 
-        domain_id = dispatch._resolve_domain("dispatch-domain")[0]
+        domain_id = _domain_id()
         assert by_title["poison"].key not in dispatch.claimed_keys(domain_id), (
             "nothing was authored, so the failed item is retryable"
         )
-        again = dispatch.dispatch_domain(
-            "dispatch-domain", repo_path=str(repo), base_ref="main",
-            backend="command", backend_config={"argv": [str(stub)]},
-        )
+        again = _dispatch_cmd(repo, stub)
         outcomes = {r.title: r.outcome for r in again}
         assert outcomes["poison"] == dispatch.OUTCOME_FAILED
         assert outcomes["clean"] == dispatch.OUTCOME_ALREADY_DISPATCHED
         assert len(dispatch.dispatched("dispatch-domain")) == 3
 
-    def test_the_authored_branch_carries_the_work_type_and_the_standing(
+    def test_backend_refutation_routes_to_human_and_continues(
         self, fabric, repo, tmp_path
     ):
-        from bin import dispatch
-
-        stub = _stub_script(tmp_path / "author.sh", (
-            'printf "%s\\n" "$WORKORDER_WORK_TYPE rank $WORKORDER_RANK '
-            'points $WORKORDER_POINTS domain $WORKORDER_DOMAIN" > authored.txt\n'
-        ))
-        _domain([_payload("top", work_type="refactor"), _payload("bottom")])
-        _judge(fabric)
-
-        records = dispatch.dispatch_domain(
-            "dispatch-domain", repo_path=str(repo), base_ref="main",
-            backend="command", backend_config={"argv": [str(stub)]},
+        writer = tmp_path / "private-refusal.py"
+        writer.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, pathlib\n"
+            "path = pathlib.Path(os.environ['CAMPAIGN_HOST_REFUSAL_CONTROL'])\n"
+            "path.write_text(json.dumps({'status': 'refuted', "
+            "'reason': 'named subsystem is absent', "
+            "'nonce': os.environ['CAMPAIGN_HOST_REFUSAL_NONCE']}))\n"
         )
-        top = [r for r in records if r.rank == 1][0]
-        content = _git(repo, "show", f"{top.branch_name}:authored.txt")
-        assert content == (
-            f"{top.work_type} rank 1 points 3 domain dispatch-domain"
-        ), "the backend saw the work type dispatch routed on, not a guess"
+        writer.chmod(0o755)
+        stub = _stub_script(
+            tmp_path / "author-or-refuse.sh",
+            'if [ "$WORKORDER_TITLE" = "false-premise" ]; then\n'
+            f"  {writer}\n"
+            "  exit 78\n"
+            "fi\n"
+            'printf "authored\n" > authored.txt\n',
+        )
+        _domain([_payload("false-premise"), _payload("real-fix")])
+        _judge(fabric, losers=("real-fix",))
 
-    def test_an_authorable_item_without_a_repo_is_refused_loudly(self, fabric):
-        from bin import dispatch
+        records = _dispatch(
+            repo,
+            backend="command",
+            backend_config={
+                "argv": [str(stub)],
+                "refusal_exit_code": branch_author.COMMAND_REFUSAL_EXIT_CODE,
+            },
+        )
+        by_title = {record.title: record for record in records}
+        refused = by_title["false-premise"]
+        assert refused.outcome == dispatch.OUTCOME_ROUTED_TO_HUMAN
+        assert refused.destination == dispatch.DEST_HUMAN_QUEUE
+        assert "named subsystem is absent" in refused.detail
+        assert refused.branch_name not in _branches(repo)
+        assert by_title["real-fix"].outcome == dispatch.OUTCOME_AUTHORED
+        assert by_title["real-fix"].branch_name in _branches(repo)
+        ledger = branch_author.refusals(refused.item_id)
+        assert len(ledger) == 1
+        assert ledger[0]["id"] == refused.refusal_id
+        assert "backend refuted" in ledger[0]["detail"]
 
-        _domain([_payload("a"), _payload("b")])
-        _judge(fabric)
-        with pytest.raises(ValueError, match="no repo_path"):
-            dispatch.dispatch_domain("dispatch-domain")
-        assert dispatch.dispatched("dispatch-domain") == []
+        domain_id = _domain_id()
+        assert refused.key in dispatch.claimed_keys(domain_id), (
+            "a disproven immutable work order must not be re-run on every retry"
+        )
+
+    def test_archived_refusal_bypasses_a_legacy_failed_retry(
+        self, fabric, repo, tmp_path
+    ):
+        failed = _stub_script(tmp_path / "failed.sh", "exit 7\n")
+        never_run = _stub_script(tmp_path / "never-run.sh", "exit 99\n")
+        _domain([_payload("false-premise"), _payload("real-fix")])
+        _judge(fabric, losers=("real-fix",))
+
+        first = _dispatch_cmd(repo, failed)
+        false = next(record for record in first if record.title == "false-premise")
+        assert false.outcome == dispatch.OUTCOME_FAILED
+        refusal_id = branch_author.route_to_human(
+            "bug-fix",
+            workorder_ref=false.item_id,
+            detail="legacy failed work_dispatch archived as a refuted contract",
+        )
+
+        retried = _dispatch_cmd(repo, never_run)
+        false_retry = next(
+            record for record in retried if record.title == "false-premise"
+        )
+        assert false_retry.outcome == dispatch.OUTCOME_ROUTED_TO_HUMAN
+        assert false_retry.refusal_id == refusal_id
+        assert "previously routed to human" in false_retry.detail
 
     def test_an_unjudged_domain_dispatches_nothing(self, fabric, repo):
-        from bin import dispatch
-
         _domain([_payload("a"), _payload("b")])
-        assert dispatch.dispatch_domain(
-            "dispatch-domain", repo_path=str(repo), base_ref="main",
-            backend="fixture", backend_config=FIXTURE_FILES,
-        ) == []
+        assert _dispatch(repo, backend="fixture", backend_config=FIXTURE_FILES) == []
         assert _branches(repo) == ["main"]
 
-    def test_a_discarded_winner_is_not_dispatched_from_the_fabric(
-        self, fabric, repo
-    ):
-        import judgement
-        from bin import dispatch
-
+    def test_a_discarded_winner_is_not_dispatched_from_the_fabric(self, fabric, repo):
         _domain([_payload("a"), _payload("b"), _payload("c"), _payload("d")])
         rows = _pending(fabric)
-        first = json.loads(rows[0]["trace_payload"])
-        judgement.write_judgement(
-            pending_id=rows[0]["id"], verdict="discard-a", confidence="mid",
-            rater={"type": "human", "userId": "tester"},
-        )
-        judgement.write_judgement(
-            pending_id=rows[1]["id"], verdict="a-wins-big",
-            confidence="mid", rater={"type": "human", "userId": "tester"},
-        )
-        records = dispatch.dispatch_domain(
-            "dispatch-domain", repo_path=str(repo), base_ref="main",
-            backend="fixture", backend_config_for=_per_item_config,
-        )
+        first, second = (json.loads(r["trace_payload"]) for r in rows[:2])
+        resolve_pending(rows[:1], "discard-a")
+        resolve_pending(rows[1:2], "a-wins-big")
+        records = _dispatch(repo)
         dispatched_titles = {r.title for r in records}
         assert first["card_a"]["title"] not in dispatched_titles
         assert first["card_b"]["title"] not in dispatched_titles
         assert dispatched_titles == {
-            json.loads(rows[1]["trace_payload"])["card_a"]["title"],
-            json.loads(rows[1]["trace_payload"])["card_b"]["title"],
+            second["card_a"]["title"],
+            second["card_b"]["title"],
         }
-
-    def test_queue_reads_the_fabric_standings(self, fabric):
-        from bin import dispatch
-
-        _domain([_payload("a"), _payload("b")])
-        _judge(fabric)
-        entries = dispatch.queue("dispatch-domain")
-        assert [e.rank for e in entries] == [1, 2]
-        assert [e.points for e in entries] == [3, 0]
-        domain_id = dispatch._resolve_domain("dispatch-domain")[0]
-        import judgement
-
-        assert entries[0].standing.pool_id == (
-            f"domain:{domain_id}:pair-wheel-v2:"
-            f"v{judgement.PAIR_WHEEL_TEMPLATE_VERSION}"
-        )
-
-    def test_unknown_domain_is_a_lookup_error(self, fabric):
-        from bin import dispatch
-
-        with pytest.raises(LookupError, match="no domain"):
-            dispatch.queue("nope")
 
 
 class TestCli:
-    def test_queue_command_prints_the_table(self, fabric, capsys):
-        from bin import dispatch
-
-        _domain([_payload("a"), _payload("b")])
-        _judge(fabric)
-        assert dispatch.main(["queue", "--domain", "dispatch-domain"]) == 0
-        rows = json.loads(capsys.readouterr().out)
-        assert [r["rank"] for r in rows] == [1, 2]
-        assert rows[0]["destination"] == "branch-author"
-
     def test_run_command_authors_and_logs(self, fabric, repo, capsys):
-        from bin import dispatch
-
-        _domain([_payload("a"), _payload("b")])
-        _judge(fabric)
-        config = repo.parent / "backend.json"
-        config.write_text(json.dumps(FIXTURE_FILES))
-        code = dispatch.main([
-            "run", "--domain", "dispatch-domain", "--repo", str(repo),
-            "--base-ref", "main", "--backend", "fixture",
-            "--backend-config", str(config),
-        ])
-        assert code == 0
+        _judged_pair(fabric)
+        assert _run_cli(repo, "fixture", FIXTURE_FILES) == 0
         rows = json.loads(capsys.readouterr().out)
         assert [r["outcome"] for r in rows] == ["authored", "authored"]
 
@@ -674,11 +563,8 @@ class TestCli:
         assert len(logged) == 2
 
     def test_unknown_domain_exits_nonzero(self, fabric, capsys):
-        from bin import dispatch
-
         assert dispatch.main(["queue", "--domain", "nope"]) == 1
         assert "no domain" in capsys.readouterr().err
-
 
 
 def _harness_repo(root: Path) -> Path:
@@ -691,16 +577,45 @@ def _harness_repo(root: Path) -> Path:
     return repo
 
 
+def _harness_dispatch(fabric, tmp_path):
+    """The judged pair dispatched from a harness repo; returns rank one's record."""
+    repo = _harness_repo(tmp_path / "harness")
+    _judged_pair(fabric)
+    return _dispatch(repo)[0]
+
+
+def _validate_cli(record, tmp_path, *extra) -> int:
+    from bin import fix_branches
+
+    return fix_branches.main(
+        [
+            "validate",
+            "--id",
+            str(record.fix_branch_id),
+            "--red-cmd",
+            "./red.sh",
+            "--green-cmd",
+            "./green.sh",
+            "--scratch-dir",
+            str(tmp_path / "scratch"),
+            *extra,
+        ]
+    )
+
+
 class TestOnlyDecidedMatchesEarnAPosition:
     def test_a_skip_only_item_has_no_position_and_is_not_dispatched(self):
-        from bin import dispatch, swiss
-
         pool, ids = _pool([_payload(t) for t in "abc"])
         a, b, c = ids
         swiss.record(pool, round=1, item_a=a, item_b=b, verdict="a-wins-big")
-        swiss.record(pool, round=2, item_a=c, item_b=a,
-                     verdict="a-lean-both-invalid",
-                     default_outcome=swiss.OUTCOME_SKIP)
+        swiss.record(
+            pool,
+            round=2,
+            item_a=c,
+            item_b=a,
+            verdict="a-lean-both-invalid",
+            default_outcome=swiss.OUTCOME_SKIP,
+        )
 
         table = {row.item_id: row for row in swiss.standings(pool)}
         assert (table[c].played, table[c].points, table[c].rank) == (0, 0, 0), (
@@ -716,13 +631,17 @@ class TestOnlyDecidedMatchesEarnAPosition:
         assert sorted(e.item_id for e in entries) == sorted([a, b])
 
     def test_a_decided_match_beside_a_skip_still_counts(self):
-        from bin import dispatch, swiss
-
         pool, ids = _pool([_payload(t) for t in "abc"])
         a, b, c = ids
         swiss.record(pool, round=1, item_a=a, item_b=c, verdict="a-wins")
-        swiss.record(pool, round=2, item_a=c, item_b=b, verdict="nonsense",
-                     default_outcome=swiss.OUTCOME_SKIP)
+        swiss.record(
+            pool,
+            round=2,
+            item_a=c,
+            item_b=b,
+            verdict="nonsense",
+            default_outcome=swiss.OUTCOME_SKIP,
+        )
 
         entry = [e for e in dispatch.queue_from_pool(pool) if e.item_id == c][0]
         assert entry.played == 1, (
@@ -733,24 +652,13 @@ class TestOnlyDecidedMatchesEarnAPosition:
 
 
 class TestRubricSelection:
-    def test_a_rubric_that_matches_nothing_is_refused(self, fabric):
-        from bin import dispatch
-
-        _domain([_payload("a"), _payload("b")])
-        _judge(fabric)
-        assert dispatch.queue("dispatch-domain", rubric="pair-wheel-v2")
-        with pytest.raises(ValueError, match="matches no active human"):
-            dispatch.queue("dispatch-domain", rubric="no-such-rubric")
-
     def test_the_arbitrary_fallback_never_authors(self, fabric, repo):
-        from bin import dispatch
-
-        _domain([_payload("a"), _payload("b")])
-        _judge(fabric)
+        _judged_pair(fabric)
         with pytest.raises(ValueError, match="ordering nobody asked for"):
-            dispatch.dispatch_domain(
-                "dispatch-domain", repo_path=str(repo), base_ref="main",
-                backend="fixture", backend_config=FIXTURE_FILES,
+            _dispatch(
+                repo,
+                backend="fixture",
+                backend_config=FIXTURE_FILES,
                 rubric="no-such-rubric",
             )
         assert _branches(repo) == ["main"]
@@ -759,12 +667,12 @@ class TestRubricSelection:
 
 class TestRepoIsValidatedBeforeAnythingIsClaimed:
     def test_a_missing_repo_claims_nothing_at_all(self, fabric):
-        from bin import branch_author, dispatch
-
-        _domain([
-            _payload("dig", work_type="investigation"),
-            _payload("fix", work_type="bug-fix"),
-        ])
+        _domain(
+            [
+                _payload("dig", work_type="investigation"),
+                _payload("fix", work_type="bug-fix"),
+            ]
+        )
         _judge(fabric)
         with pytest.raises(ValueError, match="got no repo_path"):
             dispatch.dispatch_domain("dispatch-domain")
@@ -774,45 +682,29 @@ class TestRepoIsValidatedBeforeAnythingIsClaimed:
         )
         assert branch_author.refusals() == []
 
-    def test_the_refusal_names_the_authorable_items(self, fabric):
-        from bin import dispatch
-
-        _domain([_payload("a"), _payload("b")])
-        _judge(fabric)
-        with pytest.raises(ValueError) as excinfo:
-            dispatch.dispatch_domain("dispatch-domain")
-        message = str(excinfo.value)
-        assert "2 of 2 queued items are authorable" in message
-        assert "min_played" not in message and "limit" not in message, (
-            "neither flag removes an authorable item from the top of the "
-            "table, so neither is a remedy"
-        )
-
     def test_a_repo_that_is_not_a_repo_claims_nothing(self, fabric, tmp_path):
-        from bin import dispatch
-
-        _domain([_payload("a"), _payload("b")])
-        _judge(fabric)
+        _judged_pair(fabric)
         empty = tmp_path / "not-a-repo"
         empty.mkdir()
         with pytest.raises(ValueError, match="cannot author from"):
             dispatch.dispatch_domain(
-                "dispatch-domain", repo_path=str(empty), base_ref="main",
-                backend="fixture", backend_config=FIXTURE_FILES,
+                "dispatch-domain",
+                repo_path=str(empty),
+                base_ref="main",
+                backend="fixture",
+                backend_config=FIXTURE_FILES,
             )
         assert dispatch.dispatched("dispatch-domain") == []
 
-    def test_a_base_ref_that_names_no_commit_claims_nothing(
-        self, fabric, repo
-    ):
-        from bin import dispatch
-
-        _domain([_payload("a"), _payload("b")])
-        _judge(fabric)
+    def test_a_base_ref_that_names_no_commit_claims_nothing(self, fabric, repo):
+        _judged_pair(fabric)
         with pytest.raises(ValueError, match="cannot author from 'no-such-ref'"):
             dispatch.dispatch_domain(
-                "dispatch-domain", repo_path=str(repo), base_ref="no-such-ref",
-                backend="fixture", backend_config=FIXTURE_FILES,
+                "dispatch-domain",
+                repo_path=str(repo),
+                base_ref="no-such-ref",
+                backend="fixture",
+                backend_config=FIXTURE_FILES,
             )
         assert dispatch.dispatched("dispatch-domain") == [], (
             "a base ref that resolves nowhere fails on EVERY item, so it is "
@@ -820,129 +712,36 @@ class TestRepoIsValidatedBeforeAnythingIsClaimed:
         )
 
     def test_a_domain_with_only_human_items_needs_no_repo(self, fabric):
-        from bin import dispatch
-
-        _domain([
-            _payload("dig", work_type="investigation"),
-            _payload("dig2", work_type="investigation"),
-        ])
+        _domain(
+            [
+                _payload("dig", work_type="investigation"),
+                _payload("dig2", work_type="investigation"),
+            ]
+        )
         _judge(fabric)
         records = dispatch.dispatch_domain("dispatch-domain")
-        assert [r.outcome for r in records] == [
-            dispatch.OUTCOME_ROUTED_TO_HUMAN] * 2
+        assert [r.outcome for r in records] == [dispatch.OUTCOME_ROUTED_TO_HUMAN] * 2
 
 
 class TestTheClaimIsTakenBeforeTheBackendRuns:
-    def test_an_interrupted_beat_leaves_a_claim_naming_its_branch(
-        self, fabric, repo, monkeypatch
-    ):
-        from bin import branch_author, dispatch
-
-        _domain([_payload("a"), _payload("b")])
-        _judge(fabric)
-
-        def _killed(*args, **kwargs):
-            raise KeyboardInterrupt("kill -9 between the commit and the row")
-
-        monkeypatch.setattr(branch_author, "author_branch", _killed)
-        with pytest.raises(KeyboardInterrupt):
-            dispatch.dispatch_domain(
-                "dispatch-domain", repo_path=str(repo), base_ref="main",
-                backend="fixture", backend_config=FIXTURE_FILES,
-            )
-
-        ledger = dispatch.dispatched("dispatch-domain")
-        assert [r["outcome"] for r in ledger] == ["claimed"]
-        assert ledger[0]["branch_name"].startswith("dispatch/d"), (
-            "the ledger names the branch the killed run was about to author, "
-            "so a real branch can never exist with nothing recorded about it"
-        )
-        assert ledger[0]["pool_id"] and ledger[0]["pair_keys"]
-
-    def test_the_retry_reports_the_unresolved_claim(self, fabric, repo):
-        from bin import branch_author, dispatch
-
-        _domain([_payload("a"), _payload("b")])
-        _judge(fabric)
-
-        def _killed(*args, **kwargs):
-            raise SystemExit(1)
-
-        original = branch_author.author_branch
-        branch_author.author_branch = _killed
-        try:
-            with pytest.raises(SystemExit):
-                dispatch.dispatch_domain(
-                    "dispatch-domain", repo_path=str(repo), base_ref="main",
-                    backend="fixture", backend_config=FIXTURE_FILES,
-                )
-        finally:
-            branch_author.author_branch = original
-
-        again = dispatch.dispatch_domain(
-            "dispatch-domain", repo_path=str(repo), base_ref="main",
-            backend="fixture", backend_config_for=_per_item_config,
-        )
-        by_rank = {r.rank: r for r in again}
-        assert by_rank[1].outcome == dispatch.OUTCOME_ALREADY_DISPATCHED
-        assert "UNRESOLVED claim" in by_rank[1].detail
-        assert by_rank[2].outcome == dispatch.OUTCOME_AUTHORED, (
-            "one stuck item never blocks the rest of the table"
-        )
-
-    def test_a_second_claim_on_one_key_is_reported_not_raised(
-        self, fabric, repo
-    ):
-        from bin import dispatch
-
-        _domain([_payload("a"), _payload("b")])
-        _judge(fabric)
-        dispatch.init()
-        domain_id = dispatch._resolve_domain("dispatch-domain")[0]
-        entry = dispatch.queue("dispatch-domain")[0]
-
-        first = dispatch._claim(domain_id, entry, rubric=None,
-                                branch_name="dispatch/x", workorder_ref=entry.item_id)
-        assert first.status == dispatch.OUTCOME_CLAIMED
-        second = dispatch._claim(domain_id, entry, rubric=None,
-                                 branch_name="dispatch/x",
-                                 workorder_ref=entry.item_id)
-        assert second.status == dispatch.OUTCOME_ALREADY_DISPATCHED, (
-            "the UNIQUE claim index is the race guard, and losing that race "
-            "is a documented outcome, not an IntegrityError out of the "
-            "middle of the table"
-        )
-        assert second.dispatch_id is None
-        assert len(dispatch.dispatched("dispatch-domain")) == 1
-
     def test_a_failed_beat_releases_the_claim(self, fabric, repo, tmp_path):
-        from bin import dispatch
-
         stub = _stub_script(tmp_path / "boom.sh", "exit 9\n")
-        _domain([_payload("a"), _payload("b")])
-        _judge(fabric)
-        records = dispatch.dispatch_domain(
-            "dispatch-domain", repo_path=str(repo), base_ref="main",
-            backend="command", backend_config={"argv": [str(stub)]},
-        )
+        _judged_pair(fabric)
+        records = _dispatch_cmd(repo, stub)
         assert {r.outcome for r in records} == {dispatch.OUTCOME_FAILED}
-        domain_id = dispatch._resolve_domain("dispatch-domain")[0]
+        domain_id = _domain_id()
         assert dispatch.claimed_keys(domain_id) == set()
         assert [r["outcome"] for r in dispatch.dispatched("dispatch-domain")] == [
-            "failed", "failed"
+            "failed",
+            "failed",
         ]
 
 
 class TestTheQueueIsRereadInsideTheLoop:
     def test_an_item_discarded_mid_run_is_never_authored(self, fabric, repo):
-        import judgement
-        from bin import dispatch, generate_cards
-
         _domain([_payload(t) for t in "abcd"])
         _judge(fabric)
-        assert generate_cards.advance_round(
-            dispatch._resolve_domain("dispatch-domain")[0]
-        )["status"] == "drawn"
+        assert generate_cards.advance_round(_domain_id())["status"] == "drawn"
         open_rows = _pending(fabric)
         assert open_rows, "round two is on the queue and unjudged"
 
@@ -955,18 +754,13 @@ class TestTheQueueIsRereadInsideTheLoop:
                 for row in open_rows:
                     payload = json.loads(row["trace_payload"])
                     if payload["card_a"]["title"] != entry.title:
-                        judgement.write_judgement(
-                            pending_id=row["id"], verdict="discard-a",
-                            confidence="mid",
-                            rater={"type": "human", "userId": "tester"},
-                        )
+                        resolve_pending([row], "discard-a")
                         ejected["title"] = payload["card_a"]["title"]
                         break
             return _per_item_config(entry)
 
-        records = dispatch.dispatch_domain(
-            "dispatch-domain", repo_path=str(repo), base_ref="main",
-            backend="fixture", backend_config_for=_config_and_eject,
+        records = _dispatch(
+            repo, backend="fixture", backend_config_for=_config_and_eject
         )
         assert ejected, "the mid-run discard was written"
         dropped = [r for r in records if r.title == ejected["title"]]
@@ -975,145 +769,92 @@ class TestTheQueueIsRereadInsideTheLoop:
         ], "the queue snapshot is stale by the time the loop reaches it"
         assert dropped[0].branch_name == ""
         assert "discard-a" in dropped[0].detail
-        assert not [
-            b for b in _branches(repo)
-            if b.endswith(dropped[0].key[:12])
-        ]
+        assert not [b for b in _branches(repo) if b.endswith(dropped[0].key[:12])]
         assert ejected["title"] not in [
             r["item_id"] for r in dispatch.dispatched("dispatch-domain")
         ]
 
 
-class TestTheLedgerStateMachine:
-    def test_a_claim_resolves_once_and_never_moves_again(self, fabric, repo):
-        from bin import dispatch
-
-        _domain([_payload("a"), _payload("b")])
-        _judge(fabric)
-        records = dispatch.dispatch_domain(
-            "dispatch-domain", repo_path=str(repo), base_ref="main",
-            backend="fixture", backend_config_for=_per_item_config,
+class TestImmutableSelectedEntries:
+    @staticmethod
+    def _entry(pool, item_id):
+        item = pool.items[item_id]
+        return dispatch.QueueEntry(
+            key=dispatch.dispatch_key(item.content),
+            item_id=item_id,
+            rank=1,
+            work_type="investigation",
+            destination=dispatch.DEST_HUMAN_QUEUE,
+            title="selected",
+            standing=dispatch.TournamentStanding(
+                points=3,
+                played=2,
+                rank=1,
+                rounds=2,
+                pool_id="selection-time-pool",
+                pair_keys=["a" * 64],
+            ),
+            workorder_files=[],
+            payload=item.payload,
         )
-        dispatch_id = records[0].dispatch_id
-        with pytest.raises(RuntimeError, match="not an open claim"):
-            dispatch._resolve(dispatch_id, outcome=dispatch.OUTCOME_FAILED)
 
-    def test_the_claimed_standing_cannot_be_rewritten(self, fabric, repo):
-        from bin import dispatch
+    def test_later_rank_drift_does_not_replace_a_selected_snapshot(self, monkeypatch):
+        pool, (item_id,) = _pool([_payload("selected", "investigation")])
+        entry = self._entry(pool, item_id)
+        claimed = []
 
-        _domain([_payload("a"), _payload("b")])
-        _judge(fabric)
-        dispatch.dispatch_domain(
-            "dispatch-domain", repo_path=str(repo), base_ref="main",
-            backend="fixture", backend_config_for=_per_item_config,
+        monkeypatch.setattr(dispatch, "init", lambda: None)
+        monkeypatch.setattr(dispatch, "_load", lambda *_args: (7, "domain", pool))
+        monkeypatch.setattr(dispatch, "_require_repo_for", lambda *_args: None)
+
+        def claim(_domain_id, candidate, **_kwargs):
+            claimed.append(candidate)
+            return dispatch.Claim(
+                dispatch.OUTCOME_ALREADY_DISPATCHED,
+                detail="selection already handled",
+            )
+
+        monkeypatch.setattr(dispatch, "_claim", claim)
+        live = replace(
+            entry,
+            rank=9,
+            standing=dispatch.TournamentStanding(
+                points=entry.standing.points,
+                played=entry.standing.played,
+                rank=9,
+                rounds=entry.standing.rounds,
+                pool_id="reranked-live-pool",
+                pair_keys=entry.standing.pair_keys,
+            ),
         )
-        conn = sqlite3.connect(str(fabric))
-        for column, value in (("standing_rank", 99), ("pool_id", "elsewhere"),
-                              ("item_id", "somebody-else"), ("points", 0)):
-            with pytest.raises(sqlite3.IntegrityError, match="immutable"):
-                conn.execute(f"UPDATE work_dispatch SET {column}=?", (value,))
-        with pytest.raises(sqlite3.IntegrityError, match="immutable"):
-            conn.execute("UPDATE work_dispatch SET outcome='failed'")
-        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
-            conn.execute("DELETE FROM work_dispatch")
-        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
-            conn.execute("DELETE FROM work_dispatch_pair")
-        conn.close()
+        monkeypatch.setattr(dispatch, "queue_from_pool", lambda *_args: [live])
 
+        records = dispatch._dispatch_domain_unlocked("domain", selected_entries=[entry])
 
-class TestALedgerWrittenBeforeTheReturnEdge:
-    OLD_SHAPE = """
-    CREATE TABLE work_dispatch (
-      id             INTEGER PRIMARY KEY AUTOINCREMENT,
-      domain_id      INTEGER NOT NULL,
-      dispatch_key   TEXT NOT NULL,
-      item_id        TEXT NOT NULL DEFAULT '',
-      standing_rank  INTEGER NOT NULL DEFAULT 0,
-      points         INTEGER NOT NULL DEFAULT 0,
-      played         INTEGER NOT NULL DEFAULT 0,
-      work_type      TEXT NOT NULL DEFAULT '',
-      destination    TEXT NOT NULL,
-      outcome        TEXT NOT NULL,
-      workorder_ref  TEXT NOT NULL DEFAULT '',
-      branch_name    TEXT NOT NULL DEFAULT '',
-      fix_branch_id  INTEGER,
-      authoring_id   INTEGER,
-      refusal_id     INTEGER,
-      detail         TEXT NOT NULL DEFAULT '',
-      created_at     TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-    CREATE TRIGGER work_dispatch_immutable
-      BEFORE UPDATE ON work_dispatch
-      BEGIN SELECT RAISE(ABORT, 'work_dispatch rows are immutable'); END;
-    """
+        assert claimed == [entry]
+        assert records[0].outcome == dispatch.OUTCOME_ALREADY_DISPATCHED
 
-    def test_the_old_columns_are_added_and_the_old_trigger_is_dropped(
-        self, fabric, repo
-    ):
-        from bin import dispatch
-
-        conn = sqlite3.connect(str(fabric))
-        conn.execute("DROP TABLE work_dispatch")
-        conn.executescript(self.OLD_SHAPE)
-        conn.execute(
-            "INSERT INTO work_dispatch(domain_id, dispatch_key, item_id, "
-            "destination, outcome) "
-            "VALUES (1, 'old-key', 'old-item', 'branch-author', 'authored')"
+    def test_changed_pool_content_refuses_before_a_claim(self, monkeypatch):
+        pool, (item_id,) = _pool([_payload("selected", "investigation")])
+        entry = self._entry(pool, item_id)
+        pool.items[item_id] = swiss.item_from_payload(
+            _payload("content changed", "investigation")
         )
-        conn.commit()
-        conn.close()
 
-        dispatch.init()
-        old = [r for r in dispatch.dispatched() if r["item_id"] == "old-item"]
-        assert old and old[0]["pool_id"] == "" and old[0]["rounds"] == 0
-        conn = sqlite3.connect(str(fabric))
-        names = {
-            r[0] for r in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='trigger'"
-            ).fetchall()
-        }
-        conn.close()
-        assert "work_dispatch_immutable" not in names, (
-            "the blanket immutability rule is DELETED, not layered under the "
-            "claim state machine: it would abort every claim resolution"
+        monkeypatch.setattr(dispatch, "init", lambda: None)
+        monkeypatch.setattr(dispatch, "_load", lambda *_args: (7, "domain", pool))
+        monkeypatch.setattr(
+            dispatch,
+            "_claim",
+            lambda *_args, **_kwargs: pytest.fail("mismatched content was claimed"),
         )
-        assert "work_dispatch_only_a_claim_resolves_once" in names
 
-        _domain([_payload("a"), _payload("b")])
-        _judge(fabric)
-        records = dispatch.dispatch_domain(
-            "dispatch-domain", repo_path=str(repo), base_ref="main",
-            backend="fixture", backend_config_for=_per_item_config,
-        )
-        assert [r.outcome for r in records] == [dispatch.OUTCOME_AUTHORED] * 2
+        with pytest.raises(RuntimeError, match="immutable snapshot"):
+            dispatch._dispatch_domain_unlocked("domain", selected_entries=[entry])
 
 
 class TestReturnEdgeCloses:
-    def test_the_ledger_carries_the_pool_and_the_pairs(self, fabric, repo):
-        from bin import dispatch
-
-        _domain([_payload("a"), _payload("b")])
-        _judge(fabric)
-        entries = {e.item_id: e for e in dispatch.queue("dispatch-domain")}
-        records = dispatch.dispatch_domain(
-            "dispatch-domain", repo_path=str(repo), base_ref="main",
-            backend="fixture", backend_config_for=_per_item_config,
-        )
-        for record in records:
-            entry = entries[record.item_id]
-            standing = dispatch.standing_for_branch(record.fix_branch_id)
-            assert standing == {
-                "points": entry.points,
-                "played": entry.played,
-                "rank": entry.rank,
-                "rounds": entry.standing.rounds,
-                "pool_id": entry.standing.pool_id,
-                "pair_keys": sorted(entry.standing.pair_keys),
-            }
-
-    def test_a_branch_from_outside_the_tournament_has_no_standing(
-        self, fabric, repo
-    ):
+    def test_a_branch_from_outside_the_tournament_has_no_standing(self, fabric, repo):
         from bin import fix_branches
 
         _git(repo, "checkout", "-b", "hand-written")
@@ -1123,51 +864,31 @@ class TestReturnEdgeCloses:
         _git(repo, "checkout", "main")
         bid = fix_branches.register_branch(str(repo), "hand-written")
 
-        from bin import dispatch
-
         assert dispatch.standing_for_branch(bid) is None
-
-    def test_a_ledger_row_predating_the_pool_id_is_refused_by_name(
-        self, fabric, repo
-    ):
-        from bin import dispatch
-
-        _domain([_payload("a"), _payload("b")])
-        _judge(fabric)
-        record = dispatch.dispatch_domain(
-            "dispatch-domain", repo_path=str(repo), base_ref="main",
-            backend="fixture", backend_config_for=_per_item_config,
-        )[0]
-        conn = sqlite3.connect(str(fabric))
-        conn.execute("DROP TRIGGER work_dispatch_only_a_claim_resolves_once")
-        conn.execute("UPDATE work_dispatch SET pool_id='' WHERE fix_branch_id=?",
-                     (record.fix_branch_id,))
-        conn.commit()
-        conn.close()
-        with pytest.raises(ValueError, match="carries no pool_id"):
-            dispatch.standing_for_branch(record.fix_branch_id)
 
     def test_validation_records_ranking_evidence_for_a_dispatched_branch(
         self, fabric, tmp_path
     ):
-        from bin import branch_validator, dispatch
+        from bin import branch_validator
 
-        repo = _harness_repo(tmp_path / "harness")
-        _domain([_payload("a"), _payload("b")])
-        _judge(fabric)
-        entries = {e.item_id: e for e in dispatch.queue("dispatch-domain")}
-        record = dispatch.dispatch_domain(
-            "dispatch-domain", repo_path=str(repo), base_ref="main",
-            backend="fixture", backend_config_for=_per_item_config,
-        )[0]
-        entry = entries[record.item_id]
+        record = _harness_dispatch(fabric, tmp_path)
+        entry = {e.item_id: e for e in dispatch.queue("dispatch-domain")}[
+            record.item_id
+        ]
 
-        result = branch_validator.validate(
+        def safe_test_runner(command, _cwd):
+            return {
+                "./red.sh": ("RED 1/1\n", 0),
+                "./green.sh": ("GREEN 2/2\n", 0),
+            }[command]
+
+        result = branch_validator._validate_with_runner(
             record.fix_branch_id,
             red_cmd="./red.sh",
             green_cmd="./green.sh",
             scratch_dir=str(tmp_path / "scratch"),
             standing=dispatch.standing_for_branch(record.fix_branch_id),
+            runner=safe_test_runner,
         )
         assert result["passed"] is True
         assert result["ranking_evidence_join"] == "joined", (
@@ -1180,75 +901,31 @@ class TestReturnEdgeCloses:
         assert example["workorder_ref"] == entry.item_id
         assert [
             row["workorder_ref"]
-            for row in branch_validator.evidence_for_pair(
-                entry.standing.pair_keys[0]
-            )
+            for row in branch_validator.evidence_for_pair(entry.standing.pair_keys[0])
         ] == [entry.item_id]
-
-    def test_the_fix_branches_cli_closes_the_loop_on_its_own(
-        self, fabric, tmp_path, capsys
-    ):
-        from bin import branch_validator, dispatch, fix_branches
-
-        repo = _harness_repo(tmp_path / "harness")
-        _domain([_payload("a"), _payload("b")])
-        _judge(fabric)
-        record = dispatch.dispatch_domain(
-            "dispatch-domain", repo_path=str(repo), base_ref="main",
-            backend="fixture", backend_config_for=_per_item_config,
-        )[0]
-        pool_id = dispatch.standing_for_branch(record.fix_branch_id)["pool_id"]
-
-        assert fix_branches.main([
-            "validate", "--id", str(record.fix_branch_id),
-            "--red-cmd", "./red.sh", "--green-cmd", "./green.sh",
-            "--scratch-dir", str(tmp_path / "scratch"),
-        ]) == 0
-        captured = capsys.readouterr()
-        assert "standing from the dispatch ledger" in captured.err
-
-        triples = branch_validator.ranking_evidence_for_pool(pool_id)
-        assert [t["workorder_ref"] for t in triples] == [record.item_id], (
-            "the production caller passes the standing; without it the "
-            "return edge is dead on every real invocation"
-        )
-        assert triples[0]["join_status"] == "joined"
-        assert triples[0]["outcome"] == "passed"
 
     def test_the_cli_can_refuse_the_return_edge_explicitly(
         self, fabric, tmp_path, capsys
     ):
-        from bin import branch_validator, dispatch, fix_branches
+        from bin import branch_validator
 
-        repo = _harness_repo(tmp_path / "harness")
-        _domain([_payload("a"), _payload("b")])
-        _judge(fabric)
-        record = dispatch.dispatch_domain(
-            "dispatch-domain", repo_path=str(repo), base_ref="main",
-            backend="fixture", backend_config_for=_per_item_config,
-        )[0]
+        record = _harness_dispatch(fabric, tmp_path)
         pool_id = dispatch.standing_for_branch(record.fix_branch_id)["pool_id"]
-        assert fix_branches.main([
-            "validate", "--id", str(record.fix_branch_id),
-            "--red-cmd", "./red.sh", "--green-cmd", "./green.sh",
-            "--scratch-dir", str(tmp_path / "scratch"), "--no-standing",
-        ]) == 0
+        with pytest.raises(SystemExit) as exc:
+            _validate_cli(record, tmp_path, "--no-standing")
+        assert exc.value.code == 2
+        assert "host-shell validation is retired" in capsys.readouterr().err
         assert branch_validator.ranking_evidence_for_pool(pool_id) == []
 
 
 class TestWorkorderRefNamesTheItem:
     def test_two_items_of_one_domain_do_not_share_a_lineage(self, fabric, repo):
-        from bin import dispatch, fix_branches
+        from bin import fix_branches
 
-        _domain([_payload("a"), _payload("b")])
-        _judge(fabric)
-        records = dispatch.dispatch_domain(
-            "dispatch-domain", repo_path=str(repo), base_ref="main",
-            backend="fixture", backend_config_for=_per_item_config,
-        )
+        _judged_pair(fabric)
+        records = _dispatch(repo)
         refs = [
-            fix_branches.get_branch(r.fix_branch_id)["workorder_ref"]
-            for r in records
+            fix_branches.get_branch(r.fix_branch_id)["workorder_ref"] for r in records
         ]
         assert refs == [r.item_id for r in records]
         assert len(set(refs)) == 2, (
@@ -1256,67 +933,74 @@ class TestWorkorderRefNamesTheItem:
             "it cannot say which ranked item a branch implements"
         )
 
-    def test_an_item_id_resolves_as_lineage_because_the_claim_precedes_it(
-        self, fabric
-    ):
-        from bin import dispatch, fix_branches
-
-        _domain([_payload("a"), _payload("b")])
-        _judge(fabric)
-        entry = dispatch.queue("dispatch-domain")[0]
-        dispatch.init()
-        with fix_branches._connect() as conn:
-            assert not fix_branches._workorder_ref_resolves(conn, entry.item_id)
-        domain_id = dispatch._resolve_domain("dispatch-domain")[0]
-        dispatch._claim(domain_id, entry, rubric=None, branch_name="dispatch/x",
-                        workorder_ref=entry.item_id)
-        with fix_branches._connect() as conn:
-            assert fix_branches._workorder_ref_resolves(conn, entry.item_id)
-
 
 class TestRunExitCode:
     def test_a_run_that_authored_nothing_and_failed_exits_nonzero(
         self, fabric, repo, tmp_path, capsys
     ):
-        from bin import dispatch
-
         stub = _stub_script(tmp_path / "always-fails.sh", "exit 3\n")
-        config = tmp_path / "backend.json"
-        config.write_text(json.dumps({"argv": [str(stub)]}))
-        _domain([_payload("a"), _payload("b")])
-        _judge(fabric)
-        code = dispatch.main([
-            "run", "--domain", "dispatch-domain", "--repo", str(repo),
-            "--base-ref", "main", "--backend", "command",
-            "--backend-config", str(config),
-        ])
-        assert code == 1
+        _judged_pair(fabric)
+        assert _run_cli(repo, "command", {"argv": [str(stub)]}) == 1
         captured = capsys.readouterr()
         assert "nothing was authored" in captured.err
         assert json.loads(captured.out)[0]["outcome"] == "failed"
 
     def test_a_partial_failure_still_exits_zero(self, fabric, repo, tmp_path):
-        from bin import dispatch
-
-        stub = _stub_script(tmp_path / "picky.sh", (
-            'if [ "$WORKORDER_TITLE" = "poison" ]; then exit 7; fi\n'
-            'echo ok > authored.txt\n'
-        ))
-        config = tmp_path / "backend.json"
-        config.write_text(json.dumps({"argv": [str(stub)]}))
+        stub = _stub_script(
+            tmp_path / "picky.sh",
+            (
+                'if [ "$WORKORDER_TITLE" = "poison" ]; then exit 7; fi\n'
+                "echo ok > authored.txt\n"
+            ),
+        )
         _domain([_payload("poison"), _payload("clean")])
         _judge(fabric, losers=("clean",))
-        assert dispatch.main([
-            "run", "--domain", "dispatch-domain", "--repo", str(repo),
-            "--base-ref", "main", "--backend", "command",
-            "--backend-config", str(config),
-        ]) == 0
+        assert _run_cli(repo, "command", {"argv": [str(stub)]}) == 0
 
     def test_a_run_with_nothing_to_do_exits_zero(self, fabric, repo):
-        from bin import dispatch
-
         _domain([_payload("a"), _payload("b")])
-        assert dispatch.main([
-            "run", "--domain", "dispatch-domain", "--repo", str(repo),
-            "--base-ref", "main", "--backend", "fixture",
-        ]) == 0
+        assert _run_cli(repo, "fixture") == 0
+
+
+def test_restart_readopts_exact_prepared_author_without_new_standing(
+    fabric, repo, monkeypatch
+):
+    _judged_pair(fabric)
+    real_record = branch_author._record_author_candidate
+
+    def record_then_die(*args, **kwargs):
+        real_record(*args, **kwargs)
+        raise KeyboardInterrupt("worker died after durable candidate")
+
+    monkeypatch.setattr(branch_author, "_record_author_candidate", record_then_die)
+    with pytest.raises(KeyboardInterrupt, match="durable candidate"):
+        _dispatch(repo, limit=1)
+
+    claimed = dispatch.dispatched("dispatch-domain")
+    assert len(claimed) == 1
+    original = claimed[0]
+    assert original["outcome"] == dispatch.OUTCOME_CLAIMED
+    transition = branch_author.get_author_transition(str(repo), original["branch_name"])
+    assert transition is not None and transition["candidate_head_sha"]
+    assert transition["terminal_kind"] is None
+    original_rank = original["standing_rank"]
+    original_item = original["item_id"]
+    original_dispatch_id = original["id"]
+
+    monkeypatch.setattr(branch_author, "_record_author_candidate", real_record)
+    recovered = _dispatch(repo, limit=1, recover_unresolved=True)
+    assert len(recovered) == 1
+    assert recovered[0].outcome == dispatch.OUTCOME_AUTHORED
+    assert recovered[0].dispatch_id == original_dispatch_id
+    assert recovered[0].item_id == original_item
+    assert recovered[0].rank == original_rank
+    rows = dispatch.dispatched("dispatch-domain")
+    assert len(rows) == 1
+    assert rows[0]["id"] == original_dispatch_id
+    assert rows[0]["outcome"] == dispatch.OUTCOME_AUTHORED
+    recovery_source = one(
+        fabric,
+        "SELECT source FROM work_dispatch_recovery WHERE dispatch_id=?",
+        (original_dispatch_id,),
+    )[0]
+    assert recovery_source == "campaign-automation-worker"

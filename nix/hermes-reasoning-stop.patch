@@ -1,0 +1,23 @@
+--- a/agent/turn_final_response.py
++++ b/agent/turn_final_response.py
+@@ -101,6 +101,7 @@ def finish_text_response(
+     _promoted = None
+     if (
+         finish_reason == "stop"
++        and not agent.valid_tool_names
+         and not assistant_message.tool_calls
+         and (_content is None or (isinstance(_content, str) and not _content.strip()))
+         and not any(
+@@ -127,6 +128,12 @@ def finish_text_response(
+     # empty-response warnings on the final response path.
+     agent._mute_post_response = False
+ 
++    # Tool-enabled campaign runs must not finish with planning-only reasoning.
++    # Reuse the bounded empty-response ladder; never execute markup from reasoning.
++    # Ask the next request for visible output instead of another thinking monologue.
++    if not final_response and agent.valid_tool_names and agent._extract_reasoning(assistant_message):
++        agent._ephemeral_reasoning_off = True
++
+     # Think-block-only / empty content: recovery path.
+     if not agent._has_content_after_think_block(final_response):
+         _ev = recover_empty_response(

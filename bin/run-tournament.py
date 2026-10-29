@@ -1,77 +1,23 @@
 #!/usr/bin/env python3
-"""
-run-tournament <config.json>  — Langfuse-native tournament orchestrator.
+"""run-tournament <config.json> — Langfuse-native Swiss tournament orchestrator.
 
-Drives a Swiss tournament where each match is one execution of a sandboxed
-agent (Hermes via MCP) that compares two inputs and submits a synthesis
-markdown plus a winner -- or no winner at all, which is a draw.
+Each round is one Langfuse ``run_experiment`` (dataset "tournament:<config name>", run
+"rN", one DatasetItem per match). task=run_match shells out to bin/hermes-harness.sh and
+captures (synthesis_md, winner_id) via per-match tempfiles. Item-level evaluators:
+required_sections_present (BOOLEAN), word_count_within_limit (BOOLEAN, config.max_words),
+synthesis_quality_judge (NUMERIC 0–1, LLM-as-judge).
 
-Architecture
-------------
-Each round becomes one Langfuse `run_experiment(...)` invocation:
-  - Dataset name:      "tournament:<config name>"  (created on first run)
-  - Run name:          "rN"  (round number)
-  - DatasetItems:      one per match, input = {file_a, file_b, label, …}
-  - task=run_match:    shells out to bin/hermes-harness.sh, captures
-                       (synthesis_md, winner_id) via per-match tempfiles
-  - Evaluators (item-level):
-      * required_sections_present  (BOOLEAN) — schema check
-      * word_count_within_limit    (BOOLEAN) — config.max_words
-      * synthesis_quality_judge    (NUMERIC 0–1) — LLM-as-judge
+Pairing is bin/swiss.py: win 3 / draw 1 / loss 0, seeded random first round, no repeated
+pair, ceil(log2 N) rounds over a pool that never shrinks; an odd pool gives one bye per
+round (no agent run, no points). winner_id 1 or 2 decides; anything else (0, null,
+missing winner file) is a draw. SQLite holds rounds/matches/outcomes so a resumed run
+rebuilds standings and continues at the round it stopped in. config["advance"] only
+chooses what the `conclusion` column keeps.
 
-Pairing
--------
-Pairing is bin/swiss.py — the one answer in this tree to "who plays whom":
-football points (win 3, draw 1, loss 0), a seeded random first round, later
-rounds sorted by matches played then points, never a repeated pair, and
-ceil(log2 N) rounds over a pool that never shrinks. Nothing is eliminated, so
-the run ends with a standings table rather than one conclusion. An odd pool
-gives one item a bye each round: no agent runs and no points are scored.
-
-Draws
------
-Each match produces a synthesis and a winner_id of 1 or 2. Anything else — 0,
-null, a missing winner file — is recorded as a draw, worth a point to each
-side. A comparison the agent would not call is never settled by inventing a
-winner for it.
-
-State
------
-SQLite tracks the rounds, the matches, their pair keys and their outcomes, so
-a resumed run rebuilds the standings from stored results and continues at the
-round it stopped in. config["advance"] no longer decides what the next round
-consumes — the pool is the configured inputs from first round to last — and
-survives only as the choice of what the `conclusion` column keeps.
-
-Config schema
--------------
-  {
-    "name":              "tournament",                // label + dataset suffix
-    "inputs":            ["path1", "path2", ...],     // round-1 files
-    "parallelism":       0,                           // 0 → 1 (Hermes is serial per-slot)
-    "seed":              20260101,
-    "db_path":           "/tmp/<name>.db",
-    "workdir":           "/tmp/<name>",
-    "match_prompt":      "<template>",
-    "required_sections": ["## ..."],
-    "max_words":         500,
-    "advance":           "synthesis",                 // "synthesis" | "winner"
-    "judge": {
-      "model":           "moonshotai/kimi-k3",
-      "base_url":        "https://openrouter.ai/api/v1",
-      "api_key_env":     "OPENROUTER_API_KEY",
-      "temperature":     0.0
-    },
-    "langfuse": {
-      "host":            "https://cloud.langfuse.com",
-      "tags":            ["tournament", "actions-style"]
-    }
-  }
-
-The match_prompt template sees these placeholders:
-  {LABEL}      e.g. "R2-3"
-  {INPUTS}     numbered list "1. /path/a.ts\n2. /path/b.ts"
-  {N_INPUTS}   integer count
+Config keys: name, inputs, parallelism (0 -> 1), seed, db_path, workdir, match_prompt,
+required_sections, max_words, advance ("synthesis" | "winner"),
+judge {model, base_url, api_key_env, temperature}, langfuse {host, tags}.
+match_prompt placeholders: {LABEL} ("R2-3"), {INPUTS} (numbered path list), {N_INPUTS}.
 """
 
 from __future__ import annotations
@@ -84,7 +30,8 @@ import subprocess
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Optional
+from types import SimpleNamespace
+from typing import Any
 
 try:
     import judgement  # noqa: F401  (side-effect: loads .env into os.environ)
@@ -176,20 +123,18 @@ def init_db(path: Path) -> sqlite3.Connection:
 
 VERDICT_FOR_OUTCOME = swiss.CANONICAL_VERDICT_FOR_OUTCOME
 
-THE_ORCHESTRATOR_READS_THE_ENGINES_VOCABULARY_IT_NEVER_RESTATES_IT = (
+assert set(VERDICT_FOR_OUTCOME) >= {
+    swiss.OUTCOME_A, swiss.OUTCOME_B, swiss.OUTCOME_DRAW
+}, (
     "this used to be a hand-written map of outcome to verdict. It kept "
     "naming a vocabulary the engine had retired, so every replayed match "
     "raised out of swiss.record and the shipped orchestrator could not "
     "finish a round. Reading the engine's own map means a rubric rename "
     "cannot leave this file behind."
 )
-assert set(VERDICT_FOR_OUTCOME) >= {
-    swiss.OUTCOME_A, swiss.OUTCOME_B, swiss.OUTCOME_DRAW
-}, THE_ORCHESTRATOR_READS_THE_ENGINES_VOCABULARY_IT_NEVER_RESTATES_IT
 
 def pool_item(path: str) -> swiss.Item:
-    """One entrant. The pair key hashes the file's content, so two inputs that
-    are the same text are the same entrant however they are named."""
+    """One entrant; the pair key hashes file content, so identical text is one entrant whatever its name."""
     try:
         content = Path(path).read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -197,13 +142,7 @@ def pool_item(path: str) -> swiss.Item:
     return swiss.Item(id=path, content=content)
 
 def build_pool(cfg: dict, db: sqlite3.Connection) -> swiss.Pool:
-    """Rebuild the standings from what SQLite already holds.
-
-    The pool is the configured inputs, first round to last -- it does not
-    shrink as rounds are played. Replaying the stored outcomes in round order
-    is what lets a resumed run continue at the right round with the right
-    points.
-    """
+    """Rebuild standings by replaying stored outcomes in round order over the configured inputs (the pool never shrinks)."""
     pool = swiss.new_pool(
         (pool_item(path) for path in cfg["inputs"]),
         rubric_id=str(cfg["name"]),
@@ -226,12 +165,7 @@ def build_pool(cfg: dict, db: sqlite3.Connection) -> swiss.Pool:
     return pool
 
 def insert_round(db: sqlite3.Connection, drawn: swiss.Round) -> None:
-    """Persist one drawn round.
-
-    Matches carry their pair key and wait for an outcome of 'a', 'b' or
-    'draw'. A bye is a row with no opponent, an outcome of 'bye' and no agent
-    run: the item sits out, scoring nothing.
-    """
+    """Persist one drawn round; a bye is a row with no opponent, outcome 'bye', no agent run."""
     for match in drawn.matches:
         db.execute(
             "INSERT INTO matches(round,slot,input_a,input_b,is_bye,pair_key) "
@@ -247,14 +181,9 @@ def insert_round(db: sqlite3.Connection, drawn: swiss.Round) -> None:
         )
     db.commit()
 
-def outcome_for_winner(winner_id: Optional[int]) -> str:
-    """The match outcome: 'a' when winner_id is 1, 'b' when it is 2, and
-    'draw' for everything else -- never a default win for the first input."""
-    if winner_id == 1:
-        return swiss.OUTCOME_A
-    if winner_id == 2:
-        return swiss.OUTCOME_B
-    return swiss.OUTCOME_DRAW
+def outcome_for_winner(winner_id: int | None) -> str:
+    """'a' for winner_id 1, 'b' for 2, 'draw' otherwise."""
+    return {1: swiss.OUTCOME_A, 2: swiss.OUTCOME_B}.get(winner_id, swiss.OUTCOME_DRAW)
 
 def build_prompt(template: str, label: str, inputs: list[str]) -> str:
     bullets = "\n".join(f"  {i+1}. {p}" for i, p in enumerate(inputs))
@@ -263,74 +192,53 @@ def build_prompt(template: str, label: str, inputs: list[str]) -> str:
             .replace("{INPUTS}", bullets)
             .replace("{N_INPUTS}", str(len(inputs))))
 
-def resolve_match_inputs(db_path: str, workdir: Path, row: tuple) -> list[str]:
-    """The files a match compares.
+def resolve_match_inputs(row: tuple) -> list[str]:
+    """Always the pool's own inputs (no round consumes the previous round's output)."""
+    return [ref for ref in row[2:4] if ref]
 
-    Always the pool's own inputs: under Swiss no round consumes the previous
-    round's output, so there is nothing to dereference.
-    """
-    _mid, _slot, input_a, input_b, _is_bye = row[:5]
-    return [ref for ref in (input_a, input_b) if ref]
+def _reserved_tmp(prefix: str, suffix: str) -> str:
+    """A fresh tempfile path the harness may create; the file itself is removed."""
+    fd, path = tempfile.mkstemp(prefix=prefix, suffix=suffix)
+    os.close(fd)
+    Path(path).unlink(missing_ok=True)
+    return path
 
 def run_match_subprocess(cfg: dict, db_path: str, round_n: int, row: tuple,
                          workdir: Path, trace_id: str, parent_obs_id: str) -> dict:
-    """Synchronous: invokes the harness, returns the recorded artifacts.
-
-    Returns a dict:
-      {
-        "match_id":    int,
-        "slot":        int,
-        "is_bye":      bool,
-        "synthesis":   str,            # markdown body
-        "winner_id":   Optional[int],  # None when the agent declined to pick
-        "outcome":     str,            # 'a' | 'b' | 'draw'
-        "winner_reasoning": str,
-        "exit_code":   int,
-        "stderr_tail": str,
-      }
-
-    Byes never reach here: an item sitting a round out runs no agent.
-    """
+    """Synchronous harness call. Returns {match_id, slot, is_bye, synthesis, winner_id (None when the agent declined), outcome 'a'|'b'|'draw', winner_reasoning, exit_code, stderr_tail}. Byes never reach here."""
     mid, slot, _input_a, _input_b, _is_bye = row[:5]
     outdir = workdir / f"r{round_n}"
     outdir.mkdir(parents=True, exist_ok=True)
     outpath = outdir / f"m{slot + 1}.md"
     errpath = outdir / f"m{slot + 1}.err"
 
-    files = resolve_match_inputs(db_path, workdir, row)
+    files = resolve_match_inputs(row)
 
     label = f"R{round_n}-{slot + 1}"
-    prompt_override = build_prompt(cfg["match_prompt"], label, files)
+    outfile_ipc = _reserved_tmp("tour-syn-", ".md")
+    winner_file = _reserved_tmp("tour-winner-", ".json")
 
-    fd_out, outfile_ipc = tempfile.mkstemp(prefix="tour-syn-", suffix=".md")
-    os.close(fd_out)
-    Path(outfile_ipc).unlink(missing_ok=True)
-    fd_w, winner_file = tempfile.mkstemp(prefix="tour-winner-", suffix=".json")
-    os.close(fd_w)
-    Path(winner_file).unlink(missing_ok=True)
-
-    env = os.environ.copy()
-    env["TOURNAMENT_PROMPT_OVERRIDE"] = prompt_override
-    env["TOURNAMENT_REQUIRED_SECTIONS"] = "\x1f".join(cfg["required_sections"])
-    env["TOURNAMENT_TRACE_ID"] = trace_id
+    env = {
+        **os.environ,
+        "TOURNAMENT_PROMPT_OVERRIDE": build_prompt(cfg["match_prompt"], label, files),
+        "TOURNAMENT_REQUIRED_SECTIONS": "\x1f".join(cfg["required_sections"]),
+        "TOURNAMENT_TRACE_ID": trace_id,
+        "HARNESS_SLOT": str(slot % max(cfg["parallelism"] or 1, 1)),
+        "HARNESS_OUTFILE": outfile_ipc,
+        "HARNESS_WINNER_FILE": winner_file,
+    }
     if parent_obs_id:
         env["TOURNAMENT_PARENT_OBSERVATION_ID"] = parent_obs_id
 
-    par = cfg["parallelism"] or 1
-    env["HARNESS_SLOT"] = str(slot % max(par, 1))
-    env["HARNESS_OUTFILE"] = outfile_ipc
-    env["HARNESS_WINNER_FILE"] = winner_file
-
-    cmd = [str(HARNESS), label, *files]
-
     with open(outpath, "w") as out_f, open(errpath, "w") as err_f:
         proc = subprocess.run(
-            cmd, stdout=out_f, stderr=err_f, env=env, timeout=600,
+            [str(HARNESS), label, *files], stdout=out_f, stderr=err_f, env=env,
+            timeout=600, check=False,
         )
     tail = errpath.read_text()[-400:] if errpath.exists() else ""
 
     synthesis = ""
-    winner_id: Optional[int] = None
+    winner_id: int | None = None
     winner_reasoning = ""
     if Path(outfile_ipc).exists():
         synthesis = Path(outfile_ipc).read_text()
@@ -355,13 +263,16 @@ def run_match_subprocess(cfg: dict, db_path: str, round_n: int, row: tuple,
         "exit_code": proc.returncode, "stderr_tail": tail,
     }
 
+def _synthesis_text(output: Any) -> str:
+    text = (output or {}).get("synthesis") if isinstance(output, dict) else str(output or "")
+    return str(text or "")
+
 def make_required_sections_evaluator(required: list[str]):
     from langfuse import Evaluation
 
     def evaluator(*, input: Any, output: Any, expected_output: Any = None,
-                  metadata: Optional[dict] = None) -> Evaluation:  # type: ignore[valid-type]
-        text = (output or {}).get("synthesis") if isinstance(output, dict) else str(output or "")
-        text_l = (text or "").lower()
+                  metadata: dict | None = None) -> Evaluation:  # type: ignore[valid-type]
+        text_l = _synthesis_text(output).lower()
         missing = [s for s in required if s.lower() not in text_l]
         return Evaluation(
             name="required_sections_present",
@@ -377,9 +288,8 @@ def make_word_count_evaluator(max_words: int):
     from langfuse import Evaluation
 
     def evaluator(*, input: Any, output: Any, expected_output: Any = None,
-                  metadata: Optional[dict] = None) -> Evaluation:  # type: ignore[valid-type]
-        text = (output or {}).get("synthesis") if isinstance(output, dict) else str(output or "")
-        n = len(str(text or "").split())
+                  metadata: dict | None = None) -> Evaluation:  # type: ignore[valid-type]
+        n = len(_synthesis_text(output).split())
         return Evaluation(
             name="word_count_within_limit",
             value=n <= max_words,
@@ -391,11 +301,7 @@ def make_word_count_evaluator(max_words: int):
     return evaluator
 
 def make_judge_evaluator(judge_cfg: dict, criteria: str):
-    """LLM-as-judge: scores synthesis quality 0.0–1.0.
-
-    Uses any OpenAI-compatible endpoint (httpx, no extra deps). Prompt
-    asks for structured JSON; we parse and clamp the score.
-    """
+    """LLM-as-judge over any OpenAI-compatible endpoint (httpx); structured JSON reply, score clamped to 0.0–1.0."""
     import httpx
 
     api_key = os.environ.get(judge_cfg.get("api_key_env") or "", "") or "none"
@@ -416,7 +322,7 @@ def make_judge_evaluator(judge_cfg: dict, criteria: str):
     )
 
     def score_synthesis(*, input: Any, output: Any, expected_output: Any = None,
-                       metadata: Optional[dict] = None):
+                       metadata: dict | None = None):
         from langfuse import Evaluation
 
         out = output if isinstance(output, dict) else {"synthesis": str(output or "")}
@@ -479,17 +385,12 @@ def ensure_dataset(lf: Any, dataset_name: str) -> None:
         lf.create_dataset(name=dataset_name, description="data-tournaments bracket")
 
 def upsert_dataset_items_for_round(lf: Any, dataset_name: str,
-                                   db_path: str, workdir: Path,
                                    round_n: int, rows: list[tuple]) -> dict[int, str]:
-    """Create one DatasetItem per match; return {match_id: dataset_item_id}.
-
-    `input` is a small JSON dict describing the match — file paths and the
-    match label. Files are NOT inlined; the agent reads them via read_file.
-    """
+    """One DatasetItem per match -> {match_id: dataset_item_id}. Input is paths + label; files are NOT inlined (the agent uses read_file)."""
     item_id_for_match: dict[int, str] = {}
     for row in rows:
         mid, slot, _input_a, _input_b, is_bye = row[:5]
-        files = resolve_match_inputs(db_path, workdir, row)
+        files = resolve_match_inputs(row)
         item_input = {
             "label": f"R{round_n}-{slot + 1}",
             "round": round_n,
@@ -531,7 +432,7 @@ def run_round(cfg: dict, db: sqlite3.Connection, round_n: int, workdir: Path,
     log(f"  harness={HARNESS.name} parallelism={par}  advance={cfg['advance']}")
 
     item_id_for_match = (upsert_dataset_items_for_round(
-        lf, dataset_name, cfg["db_path"], workdir, round_n, rows,
+        lf, dataset_name, round_n, rows,
     ) if lf is not None else {mid: "" for (mid, *_rest) in rows})
 
     data: list[dict] = []
@@ -542,7 +443,7 @@ def run_round(cfg: dict, db: sqlite3.Connection, round_n: int, workdir: Path,
                 "match_id": mid,
                 "round": round_n,
                 "slot": slot,
-                "files": resolve_match_inputs(cfg["db_path"], workdir, row),
+                "files": resolve_match_inputs(row),
                 "is_bye": bool(is_bye),
                 "label": f"R{round_n}-{slot + 1}",
             },
@@ -585,9 +486,10 @@ def run_round(cfg: dict, db: sqlite3.Connection, round_n: int, workdir: Path,
             )
         return result
 
-    evaluators = []
-    evaluators.append(make_required_sections_evaluator(cfg["required_sections"]))
-    evaluators.append(make_word_count_evaluator(int(cfg["max_words"])))
+    evaluators = [
+        make_required_sections_evaluator(cfg["required_sections"]),
+        make_word_count_evaluator(int(cfg["max_words"])),
+    ]
 
     judge_cfg = cfg["judge"]
     if judge_cfg and judge_cfg.get("model"):
@@ -618,24 +520,15 @@ def run_round(cfg: dict, db: sqlite3.Connection, round_n: int, workdir: Path,
         item_results = list(getattr(result, "item_results", []) or [])
     else:
         log("  langfuse: disabled (no LANGFUSE_PUBLIC_KEY/SECRET_KEY)")
-        item_results = []
-
-        class _StubResult:
-            def __init__(self, output, metadata):
-                self.output = output
-                self.metadata = metadata
-                self.evaluations = []
-
         def _run_one(d):
             try:
                 out = task(item=d)
             except Exception as e:
                 out = {"error": str(e)}
-            return _StubResult(out, d.get("metadata", {}))
+            return SimpleNamespace(output=out, metadata=d.get("metadata", {}), evaluations=[])
 
         with ThreadPoolExecutor(max_workers=par) as ex:
-            for r in ex.map(_run_one, data):
-                item_results.append(r)
+            item_results = list(ex.map(_run_one, data))
 
     advance_mode = cfg["advance"]
     failures: list[str] = []
@@ -657,13 +550,10 @@ def run_round(cfg: dict, db: sqlite3.Connection, round_n: int, workdir: Path,
 
         advancing: str = synthesis
         if advance_mode == "winner" and not is_bye and winner_id in (1, 2):
-            row = next(r for r in rows if r[0] == mid)
-            files = resolve_match_inputs(cfg["db_path"], workdir, row)
+            files = resolve_match_inputs(next(r for r in rows if r[0] == mid))
             chosen = files[winner_id - 1] if winner_id - 1 < len(files) else None
             if chosen and Path(chosen).exists():
                 advancing = Path(chosen).read_text(encoding="utf-8", errors="replace")
-            else:
-                advancing = synthesis
 
         db.execute(
             "UPDATE matches SET conclusion=?, synthesis=?, winner_id=?, "
@@ -675,19 +565,16 @@ def run_round(cfg: dict, db: sqlite3.Connection, round_n: int, workdir: Path,
     try:
         import judgement
         judgement.init_db()
-        rated_ids = [
-            mid for (mid, *_rest) in db.execute(
+        enqueued = sum(
+            len(judgement.enqueue_for_match(
+                tournament_db_path=cfg["db_path"], match_id=mid,
+            ))
+            for (mid, *_rest) in db.execute(
                 "SELECT id FROM matches WHERE round=? AND conclusion IS NOT NULL "
                 "AND is_bye=0",
                 (round_n,),
             ).fetchall()
-        ]
-        enqueued = 0
-        for mid in rated_ids:
-            enqueued += len(judgement.enqueue_for_match(
-                tournament_db_path=cfg["db_path"],
-                match_id=mid,
-            ))
+        )
         if enqueued:
             log(f"  judgement: enqueued {enqueued} pending row(s)")
             try:
@@ -718,8 +605,7 @@ def played_rounds(db: sqlite3.Connection) -> int:
     ).fetchone()[0]
 
 def resume_round(db: sqlite3.Connection) -> int:
-    """The round to run next: the lowest one still holding an unplayed match,
-    or the one after the last round on record."""
+    """Lowest round still holding an unplayed match, else the one after the last on record."""
     unfinished = db.execute(
         "SELECT MIN(round) FROM matches WHERE is_bye=0 AND outcome IS NULL"
     ).fetchone()[0]

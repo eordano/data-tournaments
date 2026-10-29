@@ -9,7 +9,7 @@ rm -rf "$TARGET"
 mkdir -p "$TARGET"
 git -C "$TARGET" init -q -b main
 
-cat > "$TARGET/retry.py" <<'PY'
+cat >"$TARGET/retry.py" <<'PY'
 """Release retry with a bug: attempt 1's deadline is carried into attempt 2."""
 import time
 
@@ -36,7 +36,7 @@ class RetryRunner:
         return {"attempt": self.attempts, "ok": False, "aborted": False}
 PY
 
-cat > "$TARGET/test_retry_red.py" <<'PY'
+cat >"$TARGET/test_retry_red.py" <<'PY'
 """RED suite: these tests FAIL on main (they encode the intended fix).
 Prints RED <observed>/<intended> where observed = tests that fail on the
 buggy code and pass after a correct fix.
@@ -82,7 +82,7 @@ def test_aborted_attempt_is_logged():
     assert any("abort" in l.lower() for l in lines), f"no abort log: {lines}"
 PY
 
-cat > "$TARGET/test_retry_green.py" <<'PY'
+cat >"$TARGET/test_retry_green.py" <<'PY'
 """GREEN suite: behavior that must keep working on every branch."""
 from retry import RetryRunner
 
@@ -105,7 +105,7 @@ def test_result_passthrough():
     assert out["result"] == {"build": 42}
 PY
 
-cat > "$TARGET/test_retry_guard.py" <<'PY'
+cat >"$TARGET/test_retry_guard.py" <<'PY'
 """GUARD suite: regressions the fix must not introduce (review-bar rules).
 
 guard 1: a fired attempt-1 deadline must NEVER be reused for attempt 2
@@ -149,7 +149,7 @@ def test_guard_budget_from_config_not_carried():
     assert out["ok"], "attempt 2 budget was carried, not from config"
 PY
 
-cat > "$TARGET/red.sh" <<'SH'
+cat >"$TARGET/red.sh" <<'SH'
 #!/bin/sh
 # RED convention: report how many intended-failure tests now PASS (i.e. the
 # fix landed). observed = passing RED tests; intended = total RED tests.
@@ -159,7 +159,7 @@ passed=$(echo "$out" | grep -oE '[0-9]+ passed' | awk '{print $1}')
 echo "RED ${passed:-0}/${total:-2}"
 SH
 
-cat > "$TARGET/green.sh" <<'SH'
+cat >"$TARGET/green.sh" <<'SH'
 #!/bin/sh
 out=$(python3 -m pytest test_retry_green.py -q 2>&1) || true
 total=$(echo "$out" | grep -oE '[0-9]+ (passed|failed)' | awk '{s+=$1} END {print s}')
@@ -167,7 +167,7 @@ passed=$(echo "$out" | grep -oE '[0-9]+ passed' | awk '{print $1}')
 echo "GREEN ${passed:-0}/${total:-3}"
 SH
 
-cat > "$TARGET/guard.sh" <<'SH'
+cat >"$TARGET/guard.sh" <<'SH'
 #!/bin/sh
 out=$(python3 -m pytest test_retry_guard.py -q 2>&1) || true
 total=$(echo "$out" | grep -oE '[0-9]+ (passed|failed)' | awk '{s+=$1} END {print s}')
@@ -181,7 +181,7 @@ G commit -qm "retry runner with carried-deadline bug + RED/GREEN/GUARD suites"
 BASE_SHA=$(G rev-parse HEAD)
 
 G checkout -qb fix/retry-deadline-reset
-cat > "$TARGET/retry.py" <<'PY'
+cat >"$TARGET/retry.py" <<'PY'
 """Release retry — FIXED: fresh per-attempt deadline from config + logging."""
 import time
 
@@ -215,7 +215,7 @@ A_SHA=$(G rev-parse HEAD)
 
 G checkout -q main
 G checkout -qb fix/retry-token-clone
-cat > "$TARGET/retry.py" <<'PY'
+cat >"$TARGET/retry.py" <<'PY'
 """Release retry — PARTIAL fix: resets the deadline check per attempt but
 carries the REMAINING budget forward (looks right, fails the config guard)."""
 import time

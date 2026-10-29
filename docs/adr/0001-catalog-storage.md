@@ -10,47 +10,41 @@
 
 ## Context
 
-We are adding a project-landscape catalog (`ProjectCatalog → LandscapeSnapshot →
-ContextPack → WorkOrder/WorkflowSpec → Temporal WorkflowRun → sandbox execution`,
-per `docs/plans/unity-explorer-release-platform.md` lines 19–24). Phase 1 needs
-persistence for: **Project, Component, Source, Capability, Skill, Environment,
-Policy, EvidenceRef, LandscapeSnapshot, ContextPack, WorkflowSpec, WorkflowRun**.
-
-This ADR decides *where those rows live and who owns the schema*. Every claim in
-the inventory below was verified against the file/line cited at commit `29ff4ef`.
+The project-landscape catalog (`ProjectCatalog → LandscapeSnapshot →
+ContextPack → WorkOrder/WorkflowSpec → Temporal WorkflowRun → sandbox
+execution`, plan lines 19–24) needs Phase 1 persistence for Project,
+Component, Source, Capability, Skill, Environment, Policy, EvidenceRef,
+LandscapeSnapshot, ContextPack, WorkflowSpec, WorkflowRun. This ADR decides
+where those rows live and who owns the schema. Every inventory claim was
+verified against the cited file/line at commit `29ff4ef`.
 
 ## 1. Inventory — current storage topology (verified)
 
 ### 1.1 Schema ownership: Python
 
-- The single fabric DB lives at `$DATA_TOURNAMENTS_HOME/judgements.db`
+- Single fabric DB at `$DATA_TOURNAMENTS_HOME/judgements.db`
   (`bin/judgement.py:64–65`: `DATA_HOME = Path(os.environ.get("DATA_TOURNAMENTS_HOME",
   "/tmp/data-tournaments"))`, `DB_PATH = DATA_HOME / "judgements.db"`).
-- The DDL source of truth is `bin/judgement_schema.sql`, applied by
-  `bin/judgement.py init_db()` (`bin/judgement.py:178–192`): it `mkdir -p`s the
-  home, runs `conn.executescript(schema_sql)`, then calls
-  `_migrate_pending_judgement(conn)` and `bin.optimizer_runs.init()`.
-- Migration style today is **idempotent bootstrap**: every table in the schema
-  file is `CREATE TABLE IF NOT EXISTS` (`bin/judgement_schema.sql:20,39,60,85,114`)
-  and post-v0 columns are added by a `PRAGMA table_info` check + `ALTER TABLE`
-  (`bin/judgement.py:289–296`, adding `pending_judgement.domain_id`). There is no
-  migration ledger/version table.
-- `bin/judgement.py:19–20` states the intent explicitly: "The schema lives at
-  bin/judgement_schema.sql so Python and Elixir can both reference it as the
-  single source of truth."
-- The Elixir side explicitly refuses to bootstrap: "The Python side is the source
-  of truth for schema bootstrap; if the fabric DB doesn't exist when the UI
-  starts, we don't try to create it here — surfaces a banner instead."
-  (`ui/lib/tournament_ui/judgement.ex:14–18`).
-- A second Python module owns one more table in the *same* DB:
-  `bin/optimizer_runs.py:32–48` defines `optimizer_run` (`CREATE TABLE IF NOT
-  EXISTS`), `_db_path()` points at the same `judgements.db`
-  (`bin/optimizer_runs.py:51–53`), and `init()` is idempotent
-  (`bin/optimizer_runs.py:62–65`).
-- `bin/domains.py:15–24` opens the same DB (`_db_path()`, `_connect()` with
-  `PRAGMA foreign_keys = ON`) for domain CRUD.
+- DDL source of truth: `bin/judgement_schema.sql`, applied by
+  `bin/judgement.py init_db()` (`bin/judgement.py:178–192`): `mkdir -p` the
+  home, `conn.executescript(schema_sql)`, then `_migrate_pending_judgement(conn)`
+  and `bin.optimizer_runs.init()`.
+- Migration style is idempotent bootstrap: every table is `CREATE TABLE IF NOT
+  EXISTS` (`bin/judgement_schema.sql:20,39,60,85,114`); post-v0 columns via
+  `PRAGMA table_info` check + `ALTER TABLE` (`bin/judgement.py:289–296`,
+  adding `pending_judgement.domain_id`). No migration ledger/version table.
+- Intent stated in both runtimes: `bin/judgement.py:19–20` ("The schema lives
+  at bin/judgement_schema.sql so Python and Elixir can both reference it as the
+  single source of truth"); `ui/lib/tournament_ui/judgement.ex:14–18` ("The
+  Python side is the source of truth for schema bootstrap; if the fabric DB
+  doesn't exist when the UI starts, we don't try to create it here — surfaces
+  a banner instead").
+- `bin/optimizer_runs.py:32–48` defines `optimizer_run` (`CREATE TABLE IF NOT
+  EXISTS`) in the same DB (`_db_path()`, `bin/optimizer_runs.py:51–53`;
+  idempotent `init()`, `:62–65`). `bin/domains.py:15–24` opens the same DB
+  (`_db_path()`, `_connect()` with `PRAGMA foreign_keys = ON`) for domain CRUD.
 
-### 1.2 Tables that exist today (`bin/judgement_schema.sql` + `bin/optimizer_runs.py`)
+### 1.2 Tables today (`bin/judgement_schema.sql` + `bin/optimizer_runs.py`)
 
 | Table | Where defined | Notes |
 |---|---|---|
@@ -61,162 +55,141 @@ the inventory below was verified against the file/line cited at commit `29ff4ef`
 | `domain` | `judgement_schema.sql:114–125` | named tournaments; JSON `corpus_source` |
 | `optimizer_run` | `optimizer_runs.py:32–48` | run status + appended `log` text + JSON `result` |
 
-Global pragmas in the schema file: `PRAGMA foreign_keys = ON; PRAGMA
-journal_mode = WAL;` (`judgement_schema.sql:16–17`).
+Global pragmas: `PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;`
+(`judgement_schema.sql:16–17`).
 
-Separate from the fabric DB, each tournament run produces its own SQLite file
-(one DB = one tournament) which the UI reads read-only
-(`ui/lib/tournament_ui/tournament.ex:1–8`, scanning `/tmp/*.db`). Those are
-out of scope here but establish the precedent of *many small SQLite files as
-run artifacts* alongside *one shared fabric DB*.
+Each tournament run also produces its own SQLite file which the UI reads
+read-only (`ui/lib/tournament_ui/tournament.ex:1–8`, scanning `/tmp/*.db`) —
+out of scope, but the precedent of many small SQLite run artifacts beside one
+shared fabric DB.
 
 ### 1.3 How ui/ accesses SQLite: exqlite directly, no Ecto
 
-- `ui/mix.exs:62` — `{:exqlite, "~> 0.23"}`. The full deps list
-  (`ui/mix.exs:41–65`) contains **no** `ecto`, `ecto_sql`, or `ecto_sqlite3`.
-- Access-layer modules under `ui/lib/tournament_ui/` that call
-  `Exqlite.Sqlite3` (verified by grep for `Exqlite.Sqlite3`):
-  - `judgement.ex` — read/write adapter over the fabric DB. Reads open
-    `mode: :readonly` (`judgement.ex:568`); writes go through a hand-rolled
-    `write_transaction/1` doing `BEGIN`/`COMMIT`/`ROLLBACK`
-    (`judgement.ex:600–622`). `submit_human/4` (`judgement.ex:140+`) INSERTs the
-    two `score` rows and completes the pending row — so **Elixir already
-    writes** to the fabric DB today.
-  - `optimizer_runs.ex` — mostly-read adapter, but `start/1` INSERTs an
-    `optimizer_run` row (`optimizer_runs.ex:24–40`); the Python runner then
-    updates it (moduledoc, `optimizer_runs.ex:2–9`).
-  - `domains.ex` — read-only adapter; moduledoc: "Writes (create/archive) go
-    through Python (`bin/domains.py`) so the Langfuse Prompts side and the
-    SQLite side stay atomic" (`domains.ex:2–7`).
+- `ui/mix.exs:62` — `{:exqlite, "~> 0.23"}`; deps (`ui/mix.exs:41–65`) contain
+  no `ecto`, `ecto_sql`, or `ecto_sqlite3`.
+- Modules under `ui/lib/tournament_ui/` calling `Exqlite.Sqlite3`:
+  - `judgement.ex` — read/write adapter. Reads open `mode: :readonly`
+    (`judgement.ex:568`); writes use a hand-rolled `write_transaction/1`
+    (`BEGIN`/`COMMIT`/`ROLLBACK`, `judgement.ex:600–622`). `submit_human/4`
+    (`judgement.ex:140+`) INSERTs the two `score` rows and completes the
+    pending row — Elixir already writes to the fabric DB.
+  - `optimizer_runs.ex` — mostly read; `start/1` INSERTs an `optimizer_run`
+    row (`optimizer_runs.ex:24–40`), then Python updates it (moduledoc,
+    `optimizer_runs.ex:2–9`).
+  - `domains.ex` — read-only; "Writes (create/archive) go through Python
+    (`bin/domains.py`) so the Langfuse Prompts side and the SQLite side stay
+    atomic" (`domains.ex:2–7`).
   - `inspect.ex` — read-only adapter for /inspect (`inspect.ex:1–18`).
-  - `tournament.ex` — read-only adapter over per-run tournament DBs.
-  - `input_sources.ex` — materialises corpus rows from arbitrary user-supplied
-    DBs (sqlite/postgres URLs) into files (`input_sources.ex:1–25`).
-- Note (pre-existing risk, not introduced here): none of the Elixir writers set
-  `busy_timeout` (grep for `busy_timeout` over `ui/lib` and `bin` returns
-  nothing), so a concurrent Python write transaction can surface as
-  `SQLITE_BUSY` in the UI. WAL mode mitigates but does not eliminate this.
+  - `tournament.ex` — read-only over per-run tournament DBs.
+  - `input_sources.ex` — materialises corpus rows from user-supplied DBs
+    (sqlite/postgres URLs) into files (`input_sources.ex:1–25`).
+- Pre-existing risk: no Elixir writer sets `busy_timeout` (grep over `ui/lib`
+  and `bin` returns nothing), so a concurrent Python write transaction can
+  surface as `SQLITE_BUSY` in the UI; WAL mitigates but does not eliminate it.
 
 ### 1.4 How DATA_TOURNAMENTS_HOME flows
 
-- Python: read per-module with an identical default —
-  `bin/judgement.py:64`, `bin/domains.py:16`, `bin/optimizer_runs.py:52`,
-  `bin/feedback.py:111`, `bin/generate_cards.py:39`, `bin/optimize.py:58`,
-  `bin/prompts.py:43`; tests point it at a tmpdir (`tests/conftest.py:34`).
-- Elixir: `TournamentUi.Paths.home/0`
-  (`ui/lib/tournament_ui/paths.ex:11`) plus the same inline pattern in
-  `judgement.ex:26`, `domains.ex:116`, `optimizer_runs.ex:14`, `inspect.ex:16`,
-  `langfuse_prompts.ex:178`.
+- Python, per-module with an identical default: `bin/judgement.py:64`,
+  `bin/domains.py:16`, `bin/optimizer_runs.py:52`, `bin/feedback.py:111`,
+  `bin/generate_cards.py:39`, `bin/optimize.py:58`, `bin/prompts.py:43`; tests
+  point it at a tmpdir (`tests/conftest.py:34`).
+- Elixir: `TournamentUi.Paths.home/0` (`ui/lib/tournament_ui/paths.ex:11`)
+  plus the inline pattern in `judgement.ex:26`, `domains.ex:116`,
+  `optimizer_runs.ex:14`, `inspect.ex:16`, `langfuse_prompts.ex:178`.
 - Shell: `bin/_env.sh:4` (`DATA_HOME="${DATA_TOURNAMENTS_HOME:-/tmp/data-tournaments}"`).
-- Elixir tests drive the Python bootstrap through the env var, e.g.
-  `ui/test/tournament_ui/judgement_test.exs:9,20,42` sets
-  `DATA_TOURNAMENTS_HOME` and shells out to Python to init the DB.
+- Elixir tests set `DATA_TOURNAMENTS_HOME` and shell out to Python to init the
+  DB (`ui/test/tournament_ui/judgement_test.exs:9,20,42`).
 
-**Summary of the existing pattern:** one shared SQLite file, WAL mode, Python
-owns DDL and idempotent bootstrap, both runtimes read, both runtimes perform
-narrow well-defined writes, `DATA_TOURNAMENTS_HOME` is the only coordination
-mechanism. Every fabric feature to date (domains, judgements, optimizer runs)
-followed this pattern.
+Summary: one shared SQLite file, WAL mode, Python owns DDL and idempotent
+bootstrap, both runtimes read, both perform narrow writes,
+`DATA_TOURNAMENTS_HOME` is the only coordination mechanism. Every fabric
+feature so far (domains, judgements, optimizer runs) follows it.
 
 ## 2. Decision
 
-**Option (a): the catalog lives in the same `judgements.db`, with Python
-remaining the sole schema owner.** New tables are added to
-`bin/judgement_schema.sql` (mutable catalog) and applied by the existing
-idempotent `init_db()` path. Elixir gets a new read-mostly adapter module
-(`TournamentUi.Catalog`, same shape as `domains.ex`). Immutable
-content-addressed artifacts (snapshots, packs) get insert-only tables whose
-primary key is the digest; large payloads live in a filesystem CAS under
-`$DATA_TOURNAMENTS_HOME/cas/` — see ADR 0002.
+Option (a): the catalog lives in the same `judgements.db`; Python remains the
+sole schema owner. New tables go in `bin/judgement_schema.sql` (mutable
+catalog), applied by the existing idempotent `init_db()`. Elixir gets a
+read-mostly adapter `TournamentUi.Catalog` (same shape as `domains.ex`).
+Immutable content-addressed artifacts (snapshots, packs) get insert-only
+tables keyed by digest; large payloads live in a filesystem CAS under
+`$DATA_TOURNAMENTS_HOME/cas/` (ADR 0002).
 
-Write-ownership rules (extending, not replacing, today's discipline):
+Write ownership, extending today's discipline:
 
 | Entity group | Schema owner | Writers | Elixir role |
 |---|---|---|---|
-| Project, Component, Source, Capability, Skill, Environment, Policy | Python (`judgement_schema.sql`) | Python CLI/modules (`bin/catalog.py`, future) | read + narrow UI edits routed through Python, exactly like `domains.ex` does today |
-| EvidenceRef, LandscapeSnapshot, ContextPack, WorkflowSpec | Python | Python only (insert-only; produced by snapshot/pack builders from Phase 0b contracts) | read-only |
-| WorkflowRun | Python | Python Temporal Activities only (workflows may not touch the DB directly — plan invariant, `unity-explorer-release-platform.md:71`) | read-only projection for the audit UI |
+| Project, Component, Source, Capability, Skill, Environment, Policy | Python (`judgement_schema.sql`) | Python CLI/modules (`bin/catalog.py`, future) | read + narrow UI edits routed through Python, like `domains.ex` |
+| EvidenceRef, LandscapeSnapshot, ContextPack, WorkflowSpec | Python | Python only (insert-only; snapshot/pack builders from Phase 0b contracts) | read-only |
+| WorkflowRun | Python | Python Temporal Activities only (workflows never touch the DB — plan invariant, `unity-explorer-release-platform.md:71`) | read-only projection for the audit UI |
 
 ### Why (a)
 
-1. **It is the only option that matches every existing pattern.** Three
-   features (domains, judgement fabric, optimizer runs) already share this DB
-   with this ownership split; the codebase self-documents the contract in both
-   runtimes (`judgement.py:19–20`, `judgement.ex:14–18`). Adding a fourth
-   feature the same way is near-zero architectural risk.
-2. **Both runtimes need catalog access, and both already have it.** The
-   Phoenix UI reads via exqlite adapters; Python (generators, judges,
-   Temporal workers) reads/writes via `sqlite3`. No new driver, dependency, or
-   service on either side.
-3. **Temporal fits without ceremony.** Workers are Python (no Elixir SDK —
-   `docs/research/durable-workflow-orchestration-2026.md:24`), and the research
-   doc already anticipates "Phoenix reads workflow state that Python workers
-   project into" a store (`durable-workflow-orchestration-2026.md:25`).
-   A `workflow_run` projection table written by Activities in the fabric DB is
-   the smallest implementation of that, and it lands next to the `work_order` /
-   judgement rows it must join against (WorkOrders are judged through the
-   existing tournament machinery — plan lines 20, 50).
-4. **Cross-entity joins stay trivial.** Judging a WorkflowSpec reuses
-   `pending_judgement`/`score`; a ContextPack cites EvidenceRefs which cite
-   Sources which belong to Projects. One DB means these are plain FK joins, the
-   same way `pending_judgement.domain_id → domain.id` works today.
-5. **Right-sized for a 2-person team.** No new infra, no ORM adoption, no
-   dual-migration story. The failure modes (SQLITE_BUSY under concurrent
-   writes) are already present and are addressed by hygiene (below), not by a
-   new engine.
+1. Matches every existing pattern: three features already share this DB with
+   this ownership split, self-documented in both runtimes
+   (`judgement.py:19–20`, `judgement.ex:14–18`). A fourth is near-zero risk.
+2. Both runtimes already have access: Phoenix via exqlite adapters, Python
+   (generators, judges, Temporal workers) via `sqlite3`. No new driver,
+   dependency or service.
+3. Temporal fits without ceremony: workers are Python (no Elixir SDK,
+   `docs/research/durable-workflow-orchestration-2026.md:24`), and that doc
+   anticipates "Phoenix reads workflow state that Python workers project
+   into" a store (`:25`). A `workflow_run` projection written by Activities in
+   the fabric DB is the smallest implementation, next to the `work_order` /
+   judgement rows it must join (WorkOrders are judged through the existing
+   tournament machinery — plan lines 20, 50).
+4. Cross-entity joins stay trivial: judging a WorkflowSpec reuses
+   `pending_judgement`/`score`; ContextPack → EvidenceRef → Source → Project
+   are plain FK joins, as `pending_judgement.domain_id → domain.id` is today.
+5. Right-sized for 2 people: no new infra, ORM, or dual-migration story. The
+   SQLITE_BUSY failure mode already exists and is addressed by hygiene.
 
 ### Concurrency hygiene shipped with this decision
 
-- Every writer (both runtimes) sets `PRAGMA busy_timeout = 5000` (or exqlite
-  equivalent) on connection open — closes the pre-existing gap noted in §1.3.
-- Keep the single-*schema*-owner rule strict: Elixir never executes DDL.
-- Keep writes short-lived and per-connection, as `write_transaction/1` already
-  does (`judgement.ex:600–622`).
-- Insert-only tables (digest-keyed) are enforced by convention plus a
-  `CREATE TRIGGER ... BEFORE UPDATE ... RAISE(ABORT)` guard (cheap in SQLite,
-  see §3).
+- Every writer in both runtimes sets `PRAGMA busy_timeout = 5000` (or exqlite
+  equivalent) on connection open — closes the §1.3 gap.
+- Elixir never executes DDL.
+- Writes stay short-lived and per-connection, as `write_transaction/1`
+  already does (`judgement.ex:600–622`).
+- Insert-only digest-keyed tables are enforced by convention plus a
+  `CREATE TRIGGER ... BEFORE UPDATE ... RAISE(ABORT)` guard (§3).
 
 ### Explicitly considered and rejected
 
-**(b) Separate `catalog.sqlite`.** Rejected. It buys write isolation we don't
-need (catalog write volume is tiny and human-paced) at the cost of losing FK
-joins between catalog entities and the judgement fabric — which Phase 2 needs
-("WorkOrders cite EvidenceRef IDs; judge view shows cited refs", plan line 50),
-and which would otherwise require `ATTACH DATABASE` in every reader in both
-runtimes, or application-level joins. It also doubles the bootstrap story
-(two init paths, two "DB missing" banners in the UI). If pack/snapshot *bulk*
-ever threatens the fabric DB's size, the escape valve is ADR 0002's filesystem
-CAS, not a second relational DB.
+(b) Separate `catalog.sqlite`. Buys write isolation we don't need (catalog
+writes are tiny and human-paced) at the cost of FK joins between catalog and
+judgement fabric, which Phase 2 needs ("WorkOrders cite EvidenceRef IDs; judge
+view shows cited refs", plan line 50) and which would otherwise require
+`ATTACH DATABASE` in every reader in both runtimes or application-level
+joins. Doubles the bootstrap story (two init paths, two "DB missing" banners).
+If pack/snapshot bulk threatens the fabric DB's size, the escape valve is ADR
+0002's filesystem CAS, not a second relational DB.
 
-**(c) Adopt Ecto + SQLite in Elixir.** Rejected for now. The research doc's
-"~5 Ecto schemas" phrasing (`context-platform-survey-2026.md:154–156, 180–182`)
-was a conceptual sketch written before auditing the repo; the reality is that
-ui/ uses exqlite directly (`ui/mix.exs:62`) and Ecto is not a dependency.
-Adopting it would mean either (i) Ecto migrations become the schema owner —
-flipping ownership to the runtime that *doesn't* run the generators, judges,
-optimizer, or Temporal workers, and breaking the "pure-UI installs call
-`python3 bin/judgement.py init` once" bootstrap (`judgement.ex:16–18`); or
-(ii) Ecto schemas as a read-mapping layer over Python-owned DDL — which adds
-`ecto`, `ecto_sql`, `ecto_sqlite3` and a Repo pool to save us hand-written
-row-decoding we have already written six times and that works. Changesets and
-query composition are real benefits, but the UI's catalog surface in Phase 1 is
-lists + detail views + a few Python-routed edits; that does not pay for an ORM
-adoption. **Revisit trigger:** if the Elixir side ever becomes a first-class
-*writer* of complex catalog mutations (nested forms, validations), reopen this
-as its own ADR.
+(c) Ecto + SQLite in Elixir. Rejected for now. The research doc's "~5 Ecto
+schemas" (`context-platform-survey-2026.md:154–156, 180–182`) predates
+auditing the repo; ui/ uses exqlite directly (`ui/mix.exs:62`). Adopting Ecto
+means either (i) Ecto migrations own the schema — flipping ownership to the
+runtime that doesn't run generators, judges, optimizer or Temporal workers,
+and breaking the "pure-UI installs call `python3 bin/judgement.py init` once"
+bootstrap (`judgement.ex:16–18`); or (ii) Ecto schemas as a read-mapping layer
+over Python-owned DDL, adding `ecto`, `ecto_sql`, `ecto_sqlite3` and a Repo
+pool to save hand-written row decoding already written six times. Changesets
+and query composition are real benefits, but Phase 1's catalog UI is lists +
+detail views + a few Python-routed edits. Revisit trigger: the Elixir side
+becoming a first-class writer of complex catalog mutations (nested forms,
+validations) — reopen as its own ADR.
 
-**(d) Postgres.** Rejected for Phase 1. It solves concurrency and typed JSON
-(`jsonb`) we don't yet need, and costs a running service, credentials plumbing
-through `DATA_TOURNAMENTS_HOME`-style config, a Python driver, an Elixir driver
-(and realistically Ecto), and a dev/test bootstrap rewrite (today tests get a
-fresh store by pointing an env var at a tmpdir — `tests/conftest.py:34`,
-`judgement_test.exs:9`). Note Temporal *server* self-hosting brings its own
-Postgres for its internal state (`durable-workflow-orchestration-2026.md:19`),
-but that instance is Temporal's implementation detail; piggybacking our domain
-schema on it would couple our catalog to workflow-engine ops. **Revisit
-triggers:** multi-host writers (UI and workers on different machines), row
-volumes where SQLite write serialization measurably hurts, or a need for
-concurrent long transactions.
+(d) Postgres. Rejected for Phase 1. Solves concurrency and `jsonb` we don't
+yet need; costs a running service, credentials plumbing through
+`DATA_TOURNAMENTS_HOME`-style config, a Python driver, an Elixir driver
+(realistically Ecto), and a dev/test bootstrap rewrite (today tests point an
+env var at a tmpdir — `tests/conftest.py:34`, `judgement_test.exs:9`).
+Temporal self-hosting brings its own Postgres
+(`durable-workflow-orchestration-2026.md:19`), but that is Temporal's
+implementation detail; piggybacking our schema on it couples the catalog to
+workflow-engine ops. Revisit triggers: multi-host writers (UI and workers on
+different machines), row volumes where SQLite write serialization measurably
+hurts, or concurrent long transactions.
 
 ## 3. Schema sketch (DDL sketch, not final)
 
@@ -224,14 +197,12 @@ Conventions follow the existing schema: `INTEGER PRIMARY KEY AUTOINCREMENT`
 for mutable entities, `TEXT` ISO-8601 timestamps via `datetime('now')`, JSON in
 `TEXT` columns. Digest-keyed tables use `TEXT PRIMARY KEY` (`sha256:<hex>`).
 
-JSON-column policy (derived from what already works — cf. the deliberate
-promotion of `ratingId` out of JSON into a real column,
-`judgement_schema.sql:12–14`):
-- **Acceptable:** payloads read whole and never filtered on — display blobs,
-  provenance detail, adapter-specific config (like `rater_config`,
-  `corpus_source` today).
-- **Harmful (promote to columns):** anything queried, joined, or indexed —
-  ids, digests, statuses, timestamps, foreign keys, names/versions.
+JSON-column policy (cf. the promotion of `ratingId` out of JSON into a real
+column, `judgement_schema.sql:12–14`): acceptable for payloads read whole and
+never filtered on (display blobs, provenance detail, adapter-specific config
+like `rater_config`, `corpus_source`); harmful — promote to columns — for
+anything queried, joined or indexed (ids, digests, statuses, timestamps, FKs,
+names/versions).
 
 ```sql
 -- ── Mutable catalog ────────────────────────────────────────────────────
@@ -387,79 +358,65 @@ CREATE INDEX IF NOT EXISTS idx_workflow_run_status ON workflow_run(status);
 ```
 
 Notes:
-- **Temporal remains the source of truth for execution state**; `workflow_run`
-  is a queryable projection for the LiveView audit UI (plan line 56), matching
-  the `optimizer_run` precedent (Python writes progress, Elixir reads —
-  `optimizer_runs.ex:2–9`).
+- Temporal remains the source of truth for execution state; `workflow_run` is
+  a queryable projection for the LiveView audit UI (plan line 56), matching
+  the `optimizer_run` precedent (`optimizer_runs.ex:2–9`).
 - Provenance fields on mutable rows are system-stamped, never model-supplied,
-  following the `bin/workorder.py` rule (its module docstring: "The SYSTEM
-  supplies provenance … stamps these").
-- Immutable rows coexist with mutable rows cleanly because they *reference*
-  mutable rows only by integer FK captured at insert time, plus copied
-  attributes that must not drift (e.g. `evidence_ref.trust_tier`).
+  per the `bin/workorder.py` docstring rule ("The SYSTEM supplies provenance …
+  stamps these").
+- Immutable rows reference mutable rows only by integer FK captured at insert
+  time, plus copied attributes that must not drift (e.g.
+  `evidence_ref.trust_tier`).
 
 ## 4. Migration plan (each step independently shippable)
 
-Today's baseline: `init_db()` runs `executescript` on the schema file plus
-targeted `ALTER TABLE`s (`judgement.py:178–192, 289–296`). All steps below ride
-that exact mechanism; `CREATE TABLE IF NOT EXISTS` keeps every step idempotent
-and safe to re-run.
+Baseline: `init_db()` runs `executescript` on the schema file plus targeted
+`ALTER TABLE`s (`judgement.py:178–192, 289–296`); all steps ride that
+mechanism and `CREATE TABLE IF NOT EXISTS` keeps each idempotent.
 
-1. **Concurrency hygiene (no schema change).** Add `busy_timeout` to
-   `_connect()` in `bin/judgement.py` / `bin/domains.py` / `bin/optimizer_runs.py`
-   and to the exqlite `open` sites in `judgement.ex` / `optimizer_runs.ex`.
-   *Rollback:* revert; behavior returns to today's.
-2. **Mutable catalog tables.** Append `project`, `component`, `source`,
+1. Concurrency hygiene (no schema change): `busy_timeout` in `_connect()` in
+   `bin/judgement.py` / `bin/domains.py` / `bin/optimizer_runs.py` and at the
+   exqlite `open` sites in `judgement.ex` / `optimizer_runs.ex`. Rollback:
+   revert.
+2. Mutable catalog tables: append `project`, `component`, `source`,
    `capability`, `skill`, `environment`, `policy` + join tables to
-   `bin/judgement_schema.sql`. No code reads them yet. Existing DBs pick the
-   tables up on the next `init` (idempotent). *Rollback:* remove the DDL;
-   stray empty tables in existing DBs are inert and can be dropped manually or
-   left (they are `IF NOT EXISTS`-guarded, so re-adding later is safe).
-3. **Python catalog module + CLI (`bin/catalog.py`)** with CRUD mirroring
-   `bin/domains.py`, plus pytest coverage against a tmp
-   `DATA_TOURNAMENTS_HOME` (pattern: `tests/conftest.py:34`). *Rollback:*
-   delete the module; tables remain but unused.
-4. **Elixir read adapter + catalog UI.** `TournamentUi.Catalog` copying the
-   `domains.ex` shape (read-only; edits shell out to `bin/catalog.py`, same
-   atomicity argument as `domains.ex:2–7`). MCP Resources exposure (plan line
-   44) reads through the same Python module. *Rollback:* remove
-   module/LiveView; no data impact.
-5. **Immutable artifact tables + CAS.** Add `evidence_ref`,
-   `landscape_snapshot`, `snapshot_evidence`, `context_pack`, `workflow_spec`
-   DDL + immutability triggers + the `$DATA_TOURNAMENTS_HOME/cas/` layout (ADR
-   0002). Writers are the Phase-0b/Phase-2 Python builders; digests come from
-   the Phase-0b canonical serialization. *Rollback:* stop writing; immutable
-   rows are self-contained and can be dropped wholesale (nothing mutable
-   depends on them until Phase 2 wires `work_order` citations).
-6. **`workflow_run` projection** when the Temporal spike lands (Phase 3).
-   Written only from Python Activities. *Rollback:* drop the table; Temporal
-   retains full history, so the projection can be rebuilt by a backfill script
-   querying the Temporal frontend.
+   `bin/judgement_schema.sql`; existing DBs pick them up on next `init`.
+   Rollback: remove the DDL; stray empty tables are inert.
+3. `bin/catalog.py` CRUD mirroring `bin/domains.py`, pytest against a tmp
+   `DATA_TOURNAMENTS_HOME` (`tests/conftest.py:34`). Rollback: delete the
+   module.
+4. Elixir read adapter + catalog UI: `TournamentUi.Catalog` copying the
+   `domains.ex` shape (edits shell out to `bin/catalog.py`, atomicity argument
+   `domains.ex:2–7`). MCP Resources (plan line 44) read through the same
+   Python module. Rollback: remove module/LiveView.
+5. Immutable artifact tables + CAS: `evidence_ref`, `landscape_snapshot`,
+   `snapshot_evidence`, `context_pack`, `workflow_spec` DDL + immutability
+   triggers + the `$DATA_TOURNAMENTS_HOME/cas/` layout (ADR 0002). Writers are
+   the Phase-0b/Phase-2 Python builders; digests come from the Phase-0b
+   canonical serialization. Rollback: stop writing; rows can be dropped
+   wholesale (nothing mutable depends on them until Phase 2 wires
+   `work_order` citations).
+6. `workflow_run` projection when the Temporal spike lands (Phase 3), written
+   only from Python Activities. Rollback: drop the table; Temporal retains
+   history, so a backfill script can rebuild it.
 
-Sequencing note: steps 2–4 are Phase 1; 5 is Phase 0b/2; 6 is Phase 3. Any
-step can ship without the ones after it.
+Steps 2–4 are Phase 1; 5 is Phase 0b/2; 6 is Phase 3. Any step ships without
+the ones after it.
 
 ## 5. Consequences
 
-Easier:
-- Phase 1 starts immediately: no new deps in either runtime, no infra.
-- One bootstrap (`judgement.py init`), one env var, one "DB missing" banner.
-- FK joins across catalog ↔ judgement fabric ↔ optimizer ↔ workflow runs;
-  the judge view's "shows cited refs" (plan line 50) is a two-join query.
-- Tests keep the tmpdir-env-var pattern in both runtimes unchanged.
+Easier: Phase 1 starts immediately (no new deps or infra); one bootstrap
+(`judgement.py init`), one env var, one "DB missing" banner; FK joins across
+catalog ↔ judgement fabric ↔ optimizer ↔ workflow runs (the judge view's
+"shows cited refs", plan line 50, is a two-join query); tests keep the
+tmpdir-env-var pattern in both runtimes.
 
-Harder / accepted costs:
-- SQLite single-writer-at-a-time: acceptable at this write volume, but the
-  busy_timeout hygiene in step 1 is mandatory, and bulk snapshot inserts
-  should be batched in one short transaction.
-- No migration ledger: additive `IF NOT EXISTS` + `PRAGMA table_info` ALTERs
-  scale poorly past ~a dozen ad-hoc migrations. If migration count grows, add
-  a tiny `schema_migration(version)` table — Python-owned, still no framework.
-- Elixir stays a second-class writer (by design). Complex catalog editing UX
-  will route through Python subprocess calls like domain creation does today;
-  if that becomes the bottleneck, that is the trigger to reopen option (c).
-- The fabric DB file gains tables from multiple concerns. Mitigated by ADR
-  0002 keeping bulk out of the DB, and by the fact that this is already true
-  today (judgements + domains + optimizer runs).
-
-Rejected options are documented with revisit triggers in §2.
+Accepted costs: SQLite single-writer — fine at this volume, but step-1
+busy_timeout is mandatory and bulk snapshot inserts should batch in one short
+transaction; no migration ledger — additive `IF NOT EXISTS` + `PRAGMA
+table_info` ALTERs scale poorly past ~a dozen migrations, at which point add a
+tiny Python-owned `schema_migration(version)` table; Elixir stays a
+second-class writer by design (complex catalog editing routes through Python
+subprocesses; if that bottlenecks, reopen option (c)); the fabric DB gains
+tables from multiple concerns, mitigated by ADR 0002 keeping bulk out and
+already true today.

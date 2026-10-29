@@ -1,0 +1,6 @@
+# deliberately fake Slack token in a signal fixture; the adapter test checks it is redacted
+^tests/fixtures/signals/slack-bugs\.csv:[0-9]+:.*xox[b]-111111111-FAKETOKENFAKE
+# fake Slack token in an adapter redaction test
+^tests/test_landscape_signal_adapters\.py:[0-9]+:.*xox[b]-111111111-FAKETOKENFAKE
+# fake secret value in an observation-relay redaction test
+^tests/test_campaign_observation_relay\.py:[0-9]+:\s*secret = "sk[-]super-sensitive-observation-value"

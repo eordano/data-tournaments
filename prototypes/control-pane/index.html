@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Data tournaments · Control pane sketch</title>
+  <link rel="stylesheet" href="control-pane.css">
+  <script src="run-data.js" defer></script>
+  <script src="harness-plan.js" defer></script>
+  <script src="run-evidence.js" defer></script>
+  <script src="control-pane.js" defer></script>
+</head>
+<body>
+  <!--
+  THESIS: One domain owns the complete route from source evidence to a pull request.
+  OWN-WORLD: Neutral working surfaces, graphite type, orange selection, precise rules and native controls inherited from the app's light theme.
+  STORY: Inspect recorded evidence, define domain prompts and gates, and turn prior failures into bounded workflow experiments without rewriting history.
+  FIRST VIEWPORT: Recorded evidence remains the entry point. Workflow definition keeps the domain and seven stages, with a collapsible experiment planner above them.
+  FORM: User-pinned control pane; code-first HTML sketch. Signature interaction: feedback follows the work order back into implementation.
+  FINISH: unreviewed and undocumented is unfinished; this build ends with the finish review, the verdict, DESIGN.md, and every shipping raster carrying its provenance
+  -->
+  <a href="#main" class="skip-link">Skip to workspace</a>
+  <header class="app-header">
+    <a class="brand" href="#runs" aria-label="Data tournaments recorded runs">
+      <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M3 4h5v6h5m-10 10h5v-6h5m0-7v10h7M20 4v16"/></svg>
+      <span>data tournaments</span>
+    </a>
+    <span class="sketch-label hint">HTML sketch · Sample data</span>
+  </header>
+
+  <section class="domain-bar" aria-label="Domain configuration">
+    <div class="domain-picker">
+      <label for="domain">Domain</label>
+      <select id="domain">
+        <option value="correctness">Correctness & reliability</option>
+        <option value="security">Security & privacy</option>
+        <option value="maintainability">Architecture & maintainability</option>
+      </select>
+    </div>
+    <div class="domain-goal"><label for="domain-goal">Goal</label><input id="domain-goal" type="text"></div>
+    <div class="repository"><span class="field-label">Candidate sources</span><span id="source-summary">Code exploration</span></div>
+  </section>
+
+  <nav class="view-nav" aria-label="Control pane views">
+    <a href="#runs" data-view="runs">Recorded runs</a>
+    <a href="#workflow" data-view="workflow" aria-current="page">Workflow definition</a>
+    <a href="#priority" data-view="priority">Priority review <span class="nav-count">1</span></a>
+    <a href="#quality" data-view="quality">Implementation review <span class="nav-count">1</span></a>
+    <span class="view-note small">Changes stay in this tab</span>
+  </nav>
+
+  <main id="main" tabindex="-1">
+    <section id="runs-view" hidden aria-label="Recorded run evidence"></section>
+    <section id="workflow-view" aria-label="Workflow definition">
+      <div class="page-heading row">
+        <div><h1>Workflow definition</h1><p class="soft">Set the instructions, decision owners, and next step for this domain.</p></div>
+        <button id="download" class="button secondary">Export definition <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2v10m-4-4 4 4 4-4M3 13v4h14v-4"/></svg></button>
+      </div>
+      <section id="harness-plan" aria-label="Workflow improvement experiment"></section>
+      <div class="workflow-layout">
+        <aside class="stage-rail" aria-label="Workflow stages">
+          <div class="rail-heading"><h2>Steps</h2></div>
+          <ol id="stage-list"></ol>
+          <div class="loop-key">
+            <h3 class="small">Rework loops</h3>
+            <button data-stage="4"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M6 5h8a3 3 0 0 1 0 6H3m3-3-3 3 3 3"/></svg>Check feedback <span>4. Implement</span></button>
+            <button data-stage="4"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M6 5h8a3 3 0 0 1 0 6H3m3-3-3 3 3 3"/></svg>Quality feedback <span>4. Implement</span></button>
+          </div>
+        </aside>
+        <section id="stage-editor" class="stage-editor" aria-label="Stage definition"></section>
+        <aside id="stage-context" class="stage-context" aria-label="Stage routing and preview"></aside>
+      </div>
+      <div class="workflow-footer small"><span><span class="small-dot"></span>Human gates: <strong id="gate-summary">priority + implementation quality</strong></span><span>End state: a pull request ready for review</span></div>
+    </section>
+
+    <section id="priority-view" hidden aria-label="Priority review"></section>
+    <section id="quality-view" hidden aria-label="Implementation review"></section>
+  </main>
+  <div id="announcement" class="announcement" role="status" aria-live="polite" hidden></div>
+  <noscript><p class="noscript">Enable JavaScript to explore the seven-stage sketch. No server or data connection is needed.</p></noscript>
+</body>
+</html>

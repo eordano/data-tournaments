@@ -1,0 +1,67 @@
+--- a/tools/file_tools.py
++++ b/tools/file_tools.py
+@@ -475,6 +475,7 @@ def _read_extracted_document(path: str, _resolved, offset: int, limit: int, task
+         "truncated": total_lines > end_line,
+         "extracted_document": True}
+     if result_dict["truncated"]:
++        result_dict["next_offset"] = end_line + 1
+         result_dict["hint"] = (
+             f"Use offset={end_line + 1} to continue reading "
+             f"(showing {offset}-{min(end_line, total_lines)} of {total_lines} lines)")
+@@ -733,6 +734,8 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT,
+             end_line = offset + limit - 1
+             if isinstance(total_lines, int) and total_lines > 0:
+                 end_line = min(end_line, total_lines)
++        if result_dict.get("truncated") and isinstance(total_lines, int) and end_line < total_lines:
++            result_dict.setdefault("next_offset", end_line + 1)
+         count = _record_successful_read(task_data, task_id, path, resolved_str, offset, limit,
+                                         dedup_key, partial=(offset > 1) or bool(result_dict.get("truncated")),
+                                         redacted=redacted or bool(result_dict.get("truncated_lines")),
+@@ -1165,9 +1168,12 @@ READ_FILE_SCHEMA = {
+         "properties": {
+             "path": {"type": "string", "description": "Path to the file to read (absolute, relative, or ~/path)"},
+             "offset": {"type": "integer", "description": "Line number to start reading from (1-indexed, default: 1)", "default": 1, "minimum": 1},
+-            "limit": {"type": "integer", "description": "Maximum number of lines to read (default: 2000, max: 2000). Reads are additionally capped at a ~100K-character budget with a next_offset continuation.", "default": DEFAULT_READ_LIMIT, "maximum": 2000}
++            "limit": {"type": "integer", "description": "Maximum number of lines to read (default: 200, max: 2000). Follow next_offset for additional pages or request an explicit range. Reads retain the ~100K-character cap.", "default": 200, "minimum": 1, "maximum": 2000},
++            "start_line": {"type": "integer", "minimum": 1, "description": "Inclusive 1-indexed start line; alias for offset. Do not supply conflicting starts."},
++            "end_line": {"type": "integer", "minimum": 1, "description": "Inclusive end line; computes limit from the start line. Existing output caps still apply; follow next_offset if truncated."}
+         },
+-        "required": ["path"]
++        "required": ["path"],
++        "additionalProperties": False
+     }
+ }
+ 
+@@ -1308,8 +1314,31 @@ SEARCH_FILES_SCHEMA = {
+ 
+ 
+ def _handle_read_file(args, **kw):
++    # Some local models use inclusive start/end lines. Never silently turn
++    # those requests into a repeated default-page read: that poisons dedup
++    # and prevents the model from inspecting the region it requested.
++    allowed = {"path", "offset", "limit", "start_line", "end_line"}
++    if not isinstance(args, dict) or set(args) - allowed:
++        return tool_error("read_file accepts path, offset/limit or start_line/end_line only.")
++    if not isinstance(args.get("path"), str) or not args["path"]:
++        return tool_error("read_file requires a nonempty path string.")
++    for key in ("offset", "limit", "start_line", "end_line"):
++        if key in args and (type(args[key]) is not int or args[key] < 1):
++            return tool_error("read_file line numbers and limits must be positive integers.")
++    offset = args.get("offset", args.get("start_line", 1))
++    if "start_line" in args and args["start_line"] != offset:
++        return tool_error("read_file offset and start_line disagree; supply one start line.")
++    limit = args.get("limit", 200)
++    if "end_line" in args:
++        if args["end_line"] < offset:
++            return tool_error("read_file end_line must be at least the start line (inclusive).")
++        count = args["end_line"] - offset + 1
++        if "limit" in args and limit != count:
++            return tool_error("read_file limit and end_line disagree; supply one range.")
++        limit = count
+     tid = kw.get("task_id") or "default"
+-    return read_file_tool(path=args.get("path", ""), offset=args.get("offset", 1), limit=args.get("limit", DEFAULT_READ_LIMIT), task_id=tid)
++    # Keep all existing path, device, secret, pagination and read-cache guards.
++    return read_file_tool(path=args["path"], offset=offset, limit=limit, task_id=tid)
+ 
+ 
+ def _handle_write_file(args, **kw):

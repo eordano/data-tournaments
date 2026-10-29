@@ -1,41 +1,26 @@
 """Approval gateway: the ONLY sanctioned path for approval/rejection Signals.
 
-Wave 7 (RBAC + audit). Enforces, in order:
-
-1. IDENTITY — the caller supplies an authenticated principal (Phoenix
-   session identity or CLI --approver). Blank/unknown principals are
-   rejected. This module cannot verify authentication itself; the CALLER
-   (Phoenix controller, ops shell) is the authenticator — this module
-   enforces authorization + audit.
-2. AUTHORIZATION — the principal must appear in the approver allowlist of
-   an ACTIVE policy row (kind='approval'). No active approval policy means
-   NO approvals are possible (fail closed), not everyone-is-an-approver.
-3. AUDIT — an approval_event row is written BEFORE the Signal is sent
-   (append-only; UPDATE and DELETE are blocked by triggers). If the Signal
-   send then fails, the audit row records intent and the error is raised —
-   operators reconcile from the audit trail, which is exactly its job.
-4. DELIVERY — the Temporal Signal is sent via an injected sender so this
-   module stays importable without temporalio (root test suite) and Phoenix
-   / CLI / tests share one enforcement path.
-
-Agents NEVER call this module: the MCP server's signal_approval tool
-hard-errors (spec T3); the tournament UI routes through Phoenix which
-authenticates a human session.
-
-Policy rule shape (policy.kind='approval', policy.rule JSON):
-    {"approvers": ["changeme", "..."], "scope": "release:*"}
-``scope`` is a glob matched against the temporal_workflow_id.
+Order: identity (a caller-authenticated principal; this module only authorizes and
+audits) -> authorization (principal in the approver allowlist of an ACTIVE policy row,
+kind='approval'; no active policy means no approvals, fail closed) -> audit (an
+approval_event row written BEFORE the Signal; append-only, UPDATE/DELETE blocked by
+triggers; a failed send still leaves the row) -> delivery through an injected sender
+(importable without temporalio). Agents never call this: the MCP signal_approval tool
+hard-errors (spec T3). Policy rule JSON: {"approvers": [...], "scope": "release:*"};
+``scope`` is a glob over temporal_workflow_id.
 """
 from __future__ import annotations
 
 import asyncio
 import inspect
 import json
-import os
 import re
 import sqlite3
-from pathlib import Path
-from typing import Any, Callable, Optional
+from collections.abc import Callable
+from typing import Any
+
+from bin import dbutil
+from bin.operator_identity import identity_source as _identity_source
 
 APPROVE = "approved"
 REJECT = "rejected"
@@ -43,16 +28,20 @@ REJECT = "rejected"
 class ApprovalDenied(Exception):
     """Principal missing, unknown, or not allowlisted for this workflow."""
 
-def _db_path() -> Path:
-    home = Path(os.environ.get("DATA_TOURNAMENTS_HOME", "/tmp/data-tournaments"))
-    return home / "judgements.db"
+def _ensure_identity_source_schema(conn: sqlite3.Connection) -> None:
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(approval_event)")}
+    if "identity_source" not in columns:
+        conn.execute(
+            "ALTER TABLE approval_event ADD COLUMN identity_source TEXT NOT NULL "
+            "DEFAULT 'legacy:unrecorded' CHECK (length(trim(identity_source)) "
+            "BETWEEN 1 AND 256)"
+        )
 
-def _connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(str(_db_path()))
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA busy_timeout = 5000")
-    return conn
+def init() -> None:
+    """Add provenance to a pre-OIDC approval ledger without rewriting legacy rows."""
+    with dbutil.connect() as conn:
+        _ensure_identity_source_schema(conn)
+        conn.commit()
 
 def _active_approval_policies(conn: sqlite3.Connection) -> list[sqlite3.Row]:
     try:
@@ -63,52 +52,35 @@ def _active_approval_policies(conn: sqlite3.Connection) -> list[sqlite3.Row]:
         return []
 
 def _scope_matches(workflow_id: str, scope: Any) -> bool:
-    """Strict scope matching: only ``*`` and ``?`` glob syntax.
-
-    A missing scope defaults to ``"*"`` (caller passes the default); a
-    PRESENT but malformed scope must deny, never widen: non-string scopes
-    and scopes using fnmatch features beyond * / ? (e.g. ``[abc]`` char
-    classes) are rejected. fnmatch is deliberately not used directly — its
-    char-class support is wider than the documented policy contract.
-    """
-    if not isinstance(scope, str) or not scope:
-        return False
-    if "[" in scope or "]" in scope:
+    """Only ``*``/``?`` glob syntax; non-string or fnmatch-extended scopes (``[abc]``)
+    deny, never widen."""
+    if not isinstance(scope, str) or not scope or "[" in scope or "]" in scope:
         return False
     pattern = "^" + re.escape(scope).replace(r"\*", ".*").replace(r"\?", ".") + "$"
     return re.match(pattern, workflow_id) is not None
 
 def _valid_approvers(approvers: Any) -> list[str]:
-    """Return the approver allowlist iff well-formed, else [] (deny).
+    """Approver list iff a list of non-empty strings, else [] (a bare string would
+    substring-match: 'chan' in 'changeme')."""
+    if isinstance(approvers, list) and all(
+        isinstance(a, str) and a.strip() for a in approvers
+    ):
+        return approvers
+    return []
 
-    Must be a list of non-empty strings. A bare string is rejected —
-    ``principal in "changeme"`` is SUBSTRING matching and would grant
-    'chan' against approver 'changeme' (hole found by the Elixir mirror
-    implementation, verified live).
-    """
-    if not isinstance(approvers, list):
-        return []
-    if not all(isinstance(a, str) and a.strip() for a in approvers):
-        return []
-    return approvers
+def _authorize_in(
+    conn: sqlite3.Connection, principal: str, workflow_id: str
+) -> int:
+    """Authorize against ``conn`` so policy and mutation can share a transaction.
 
-def authorize(principal: str, workflow_id: str) -> int:
-    """Return the matching policy id, or raise ApprovalDenied.
-
-    Fail-closed semantics: no principal, no active approval policy, or no
-    policy whose scope matches this workflow and whose approvers include
-    the principal -> denied. Malformed policy rows (non-dict rule, bare
-    string approvers, non-string or unsupported-syntax scope) never grant
-    and never crash the approval path.
+    This is deliberately internal: normal callers use :func:`authorize`, while
+    compound state transitions use the same write-locked snapshot for the policy,
+    audit event, and state they authorize.
     """
     principal = (principal or "").strip()
     if not principal:
         raise ApprovalDenied("no authenticated principal supplied")
-    conn = _connect()
-    try:
-        policies = _active_approval_policies(conn)
-    finally:
-        conn.close()
+    policies = _active_approval_policies(conn)
     if not policies:
         raise ApprovalDenied(
             "no active approval policy exists — approvals fail closed; "
@@ -130,40 +102,68 @@ def authorize(principal: str, workflow_id: str) -> int:
         f"{workflow_id!r}"
     )
 
+
+def authorize(principal: str, workflow_id: str) -> int:
+    """Matching policy id or ApprovalDenied; malformed policy rows never grant and never
+    crash."""
+    with dbutil.connect() as conn:
+        return _authorize_in(conn, principal, workflow_id)
+
+
+def _record_event_in(
+    conn: sqlite3.Connection,
+    *,
+    workflow_id: str,
+    decision: str,
+    approver: str,
+    reason: str,
+    policy_id: int | None,
+    identity_source: str = "legacy:unrecorded",
+) -> int:
+    """Append one audit row without committing the caller's transaction."""
+    if decision not in (APPROVE, REJECT):
+        raise ValueError(f"decision must be {APPROVE!r} or {REJECT!r}")
+    source = _identity_source(identity_source)
+    _ensure_identity_source_schema(conn)
+    cur = conn.execute(
+        "INSERT INTO approval_event(temporal_workflow_id, decision, "
+        "approver, identity_source, reason, policy_id) VALUES (?, ?, ?, ?, ?, ?)",
+        (workflow_id, decision, approver, source, reason, policy_id),
+    )
+    return int(cur.lastrowid)
+
+
 def record_event(
     *,
     workflow_id: str,
     decision: str,
     approver: str,
     reason: str,
-    policy_id: Optional[int],
+    policy_id: int | None,
+    identity_source: str = "legacy:unrecorded",
 ) -> int:
-    """Append the audit row (immutable, delete-blocked). Returns row id."""
-    if decision not in (APPROVE, REJECT):
-        raise ValueError(f"decision must be {APPROVE!r} or {REJECT!r}")
-    conn = _connect()
-    try:
-        cur = conn.execute(
-            "INSERT INTO approval_event(temporal_workflow_id, decision, "
-            "approver, reason, policy_id) VALUES (?, ?, ?, ?, ?)",
-            (workflow_id, decision, approver, reason, policy_id),
+    """Append the audit row. Returns row id."""
+    with dbutil.connect() as conn:
+        event_id = _record_event_in(
+            conn,
+            workflow_id=workflow_id,
+            decision=decision,
+            approver=approver,
+            reason=reason,
+            policy_id=policy_id,
+            identity_source=identity_source,
         )
         conn.commit()
-        return int(cur.lastrowid)
-    finally:
-        conn.close()
+        return event_id
+
 
 def list_events(workflow_id: str) -> list[dict[str, Any]]:
-    conn = _connect()
-    try:
+    with dbutil.connect() as conn:
         rows = conn.execute(
-            "SELECT * FROM approval_event WHERE temporal_workflow_id=? "
-            "ORDER BY id",
+            "SELECT * FROM approval_event WHERE temporal_workflow_id=? ORDER BY id",
             (workflow_id,),
         ).fetchall()
         return [dict(r) for r in rows]
-    finally:
-        conn.close()
 
 def submit_decision(
     *,
@@ -171,15 +171,11 @@ def submit_decision(
     approved: bool,
     principal: str,
     reason: str = "",
-    signal_sender: Optional[Callable[[str, bool, str, str], None]] = None,
+    identity_source: str = "legacy:unrecorded",
+    signal_sender: Callable[[str, bool, str, str], None] | None = None,
 ) -> dict[str, Any]:
-    """Authorize -> audit -> deliver. The one sanctioned entry point.
-
-    ``signal_sender(workflow_id, approved, approver, reason)`` performs the
-    actual Temporal Signal (bin.release_workflow.client.send_approval in
-    production; a fake in tests). Audit is written BEFORE delivery — a
-    failed send leaves the recorded intent for operator reconciliation.
-    """
+    """Authorize -> audit -> deliver via ``signal_sender(workflow_id, approved, approver,
+    reason)``; audit is written before delivery."""
     policy_id = authorize(principal, workflow_id)
     decision = APPROVE if approved else REJECT
     event_id = record_event(
@@ -188,6 +184,7 @@ def submit_decision(
         approver=principal,
         reason=reason,
         policy_id=policy_id,
+        identity_source=identity_source,
     )
     if signal_sender is None:
         from bin.release_workflow.client import send_approval

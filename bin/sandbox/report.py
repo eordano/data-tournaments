@@ -1,9 +1,4 @@
-"""Sandbox run -> EvidenceRef: preflight reports become citable evidence.
-
-The sandbox verification report is itself evidence (plan Phase 4: "report
-becomes an EvidenceRef"), so judging and release decisions can cite it by
-digest like any other landscape evidence.
-"""
+"""Sandbox run result -> citable TIER1_SYSTEM EvidenceRef (plan Phase 4)."""
 from __future__ import annotations
 
 from bin.landscape.evidence import EvidenceRef, SourceType, TrustTier
@@ -15,13 +10,8 @@ _EXCERPT_LIMIT = 2000
 def preflight_evidence(
     result: SandboxRunResult, *, retrieved_at: str, why: str
 ) -> EvidenceRef:
-    """Wrap a sandbox run result as TIER1_SYSTEM evidence.
-
-    Tier rationale: the report is produced by system-controlled
-    infrastructure (our backend, our profile pins), not by external text.
-    The excerpt is a bounded human-readable summary; the full result is
-    persisted separately (CAS) by the caller.
-    """
+    """TIER1: produced by our backend and profile pins; bounded summary excerpt, full result
+    persisted to CAS by the caller."""
     lines = [
         f"sandbox={result.backend} profile={result.profile_digest[:16]} "
         f"ok={result.ok}",

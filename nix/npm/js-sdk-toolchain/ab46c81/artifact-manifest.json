@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "source_revision": "ab46c8191eddd44d23a8e01bdf5fc7d7b7141986",
+  "generator": {
+    "node_version": "24.21.0",
+    "npm_version": "11.19.0"
+  },
+  "npmDepsFetcherVersion": 2,
+  "npmDepsHash": "sha256-EYTiT3CLABZZYz1u3tNdV+s9mhctiQjbPkgOmLM5gxk=",
+  "files": {
+    "alias/package-lock.json": "8128a7d942ba670b8754abe196c29d38a2361588e3ec7c64beb91e79be877d63",
+    "alias/package.json": "0af239897e9aa06f3f11a32b2ece9436a1f7ffb774e7a4f7c2adda79aad18faf",
+    "fixture-locks/acquisition.json": "dae3a0bbc0aaf0def810910108cfc937635eb73bc0affc554f2e473f0a3718f7",
+    "fixture-locks/dcl-test-lib-integration.package-lock.json": "14c3c9d07552eba271696be3ad3d9b0be2e44da49f5db8c42140e19d85b861f9",
+    "fixture-locks/ecs7-composite.package-lock.json": "56aabe03326fb1dc1b351a3269f329da8fd5689a9a1bfaf558ba937579ef54a4",
+    "fixture-locks/ecs7-scene.package-lock.json": "407d344d6ab7610681fa16789a76e74be22bd559936368e8e678a4c3ed46a067",
+    "fixture-locks/ecs7-ui-ethereum.package-lock.json": "e934ef0bfeaf678e57fd0a5ab3a7425140ae859cde1a7155f6bf5b2cc5417d1d",
+    "fixture-locks/sdk7-humming-birds-sync.package-lock.json": "8bad335f7705be4a67461a3ac36d4b0150df28cefa698d833beb86067dd550e7",
+    "fixture-locks/sdk7-smart-wearable.package-lock.json": "407d344d6ab7610681fa16789a76e74be22bd559936368e8e678a4c3ed46a067",
+    "fixture-locks/side-effect-free-build.package-lock.json": "1473568520f441e1ed58ac0ae6957d5c893d707180593f11b7a04bbdcd0b6510",
+    "fixture-locks/simple-scene-with-bundled.package-lock.json": "85145f6a67cf57a95cc0dc6a9a94f5ce8afd60cb3d4948740dbfe25003b33ffc",
+    "fixture-locks/simple-scene-with-library.package-lock.json": "85145f6a67cf57a95cc0dc6a9a94f5ce8afd60cb3d4948740dbfe25003b33ffc",
+    "fixture-locks/simple-scene.package-lock.json": "1473568520f441e1ed58ac0ae6957d5c893d707180593f11b7a04bbdcd0b6510",
+    "fixture-locks/snapshots.package-lock.json": "23f98fc5faaa8469a4c0ce5a1266db4c02ae14d0396b955c6ea2cec6939694cd",
+    "locks/ecs.package-lock.json": "e0eb131bf565141dcd6e500c2af82f36db236070b1f0e8236cc480c1d372d2e7",
+    "locks/playground-assets.package-lock.json": "2377f081d6b78ff576925eaac7adf4efe2528d6b6d10f8981501b9a248949f15",
+    "locks/react-ecs.package-lock.json": "b5db15b1559210f3856e1febb826ab9d3d7f374b4076720cacd78918e817d10c",
+    "locks/sdk-commands.package-lock.json": "0925a69eec66970562fb101cf4476b5895a74cba91ad2383431de11d346e4e2b",
+    "locks/sdk.package-lock.json": "b187c2f5e737ddae02ae4cc3439817496d602859668efb88248900dc1312a35b",
+    "source-contract.json": "0493fc295a7375da3bf1268788f6fdbf228c05471bbdc0ff282696efe07d4bcc"
+  }
+}

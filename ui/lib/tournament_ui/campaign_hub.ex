@@ -1,53 +1,31 @@
 defmodule TournamentUi.CampaignHub do
   @moduledoc """
-  Read-only assembly of everything a campaign touched, for the
-  /campaigns/:name exploration hub (contract:
-  docs/design/operator-environment-v13.md §4).
-
-  Linkage rules, most-honest first:
-
-    * fix branches — direct FK chain (finding.campaign_id →
-      fix_branch.finding_id). No guessing.
-    * release runs — fix_branch_ship rows of the campaign's branches FIRST
-      (real recorded linkage: the gateway wrote the workflow id). Only when
-      no ship row exists do we fall back to workflow ids that carry the
-      campaign name, and every fallback row is tagged `source: :prefix` so
-      the UI can caption it honestly.
-    * generation domains + bound pipeline — domain names prefixed with the
-      campaign name. That is naming convention only; the UI captions these
-      sections "linked by domain naming".
-
-  ADR 0001 §2: Python owns the schema and all writes; this module reads
-  only. Missing tables/DB are empty sections, never a crash
-  (Catalog/Campaigns/FixBranches precedent).
+  Read-only assembly for /campaigns/:name (docs/design/operator-environment-v13.md §4). Linkage,
+  most honest first: fix branches by finding FK; release runs by `fix_branch_ship` rows, else
+  workflow ids carrying the campaign name tagged `source: :prefix`; domains/pipeline by the
+  immutable `campaign_domain_link` row, else a labelled name-prefix fallback. Missing tables are
+  empty sections (ADR 0001 §2: Python owns schema and writes).
   """
 
-  alias Exqlite.Sqlite3
+  alias TournamentUi.Db
   alias TournamentUi.Domains
   alias TournamentUi.Environment
   alias TournamentUi.FixBranches
   alias TournamentUi.WorkflowRuns
 
-  @doc """
-  Everything the hub renders beyond the ledger, for one campaign map
-  (needs `:id` and `:name`): `domains` (name-prefix matched, for the judge
-  queue links), `branches` (finding-FK matched fix branches), `releases`
-  (`%{workflow_id, branch_id, run, source}` where source is `:ship` or
-  `:prefix`), and `bindings` (pipeline bindings of the matched domains).
-  """
+  @doc "`%{domains, branches, releases: [%{workflow_id, branch_id, run, source: :ship | :prefix}], bindings}` for a campaign map with `:id` and `:name`; domains come from campaign_domain_link, else every domain whose name starts with the campaign name."
   def load(%{id: campaign_id, name: campaign_name}) do
     finding_ids = campaign_id |> finding_ids() |> MapSet.new()
 
-    branches =
-      Enum.filter(
-        FixBranches.list_branches(),
-        &(&1.finding_id != nil and MapSet.member?(finding_ids, &1.finding_id))
-      )
+    domain_names = campaign_domains(campaign_id, campaign_name)
 
-    domain_names =
-      Domains.list()
-      |> Enum.map(& &1.name)
-      |> Enum.filter(&String.starts_with?(&1, campaign_name))
+    dispatch_branch_ids = domain_names |> dispatched_branch_ids() |> MapSet.new()
+
+    branches =
+      Enum.filter(FixBranches.list_branches(), fn branch ->
+        (branch.finding_id != nil and MapSet.member?(finding_ids, branch.finding_id)) or
+          MapSet.member?(dispatch_branch_ids, branch.id)
+      end)
 
     %{
       domains: domain_names,
@@ -57,7 +35,45 @@ defmodule TournamentUi.CampaignHub do
     }
   end
 
-  # Ship-derived linkage first; prefix fallback only when no ship row exists.
+  defp campaign_domains(campaign_id, campaign_name) do
+    sql = """
+    SELECT d.name
+    FROM campaign_domain_link l
+    JOIN domain d ON d.id=l.domain_id
+    WHERE l.campaign_id=?
+    ORDER BY d.id
+    """
+
+    case query(sql, [campaign_id]) do
+      {:ok, [[name] | _]} -> [name]
+      _ -> prefix_domains(campaign_name)
+    end
+  end
+
+  defp prefix_domains(campaign_name) do
+    Domains.list()
+    |> Enum.map(& &1.name)
+    |> Enum.filter(&String.starts_with?(&1, campaign_name))
+  end
+
+  defp dispatched_branch_ids([]), do: []
+
+  defp dispatched_branch_ids(domain_names) do
+    sql = """
+    SELECT DISTINCT w.fix_branch_id
+    FROM work_dispatch w
+    JOIN domain d ON d.id=w.domain_id
+    WHERE d.name IN (#{Db.placeholders(domain_names)})
+      AND w.outcome='authored'
+      AND w.fix_branch_id IS NOT NULL
+    """
+
+    case query(sql, domain_names) do
+      {:ok, rows} -> Enum.map(rows, fn [id] -> id end)
+      _ -> []
+    end
+  end
+
   defp releases(branches, campaign_name) do
     case ship_releases(branches) do
       [] -> prefix_releases(campaign_name)
@@ -88,8 +104,6 @@ defmodule TournamentUi.CampaignHub do
     end)
   end
 
-  # ── row plumbing ─────────────────────────────────────────────────────
-
   defp finding_ids(campaign_id) do
     case query("SELECT id FROM finding WHERE campaign_id = ?", [campaign_id]) do
       {:ok, rows} -> Enum.map(rows, fn [id] -> id end)
@@ -100,64 +114,17 @@ defmodule TournamentUi.CampaignHub do
   defp ship_rows([]), do: []
 
   defp ship_rows(branch_ids) do
-    placeholders = branch_ids |> Enum.map(fn _ -> "?" end) |> Enum.join(", ")
-
     sql = """
     SELECT id, fix_branch_id, workflow_id, tested_sha, requested_by, created_at
-    FROM fix_branch_ship WHERE fix_branch_id IN (#{placeholders})
+    FROM fix_branch_ship WHERE fix_branch_id IN (#{Db.placeholders(branch_ids)})
     ORDER BY id DESC
     """
 
-    case query(sql, branch_ids) do
-      {:ok, rows} ->
-        Enum.map(rows, fn [id, fb_id, workflow_id, tested_sha, requested_by, created_at] ->
-          %{
-            id: id,
-            fix_branch_id: fb_id,
-            workflow_id: workflow_id,
-            tested_sha: tested_sha,
-            requested_by: requested_by,
-            created_at: created_at
-          }
-        end)
-
-      _ ->
-        []
-    end
+    Db.rows(
+      query(sql, branch_ids),
+      ~w(id fix_branch_id workflow_id tested_sha requested_by created_at)a
+    )
   end
 
-  defp db_path do
-    home = System.get_env("DATA_TOURNAMENTS_HOME") || "/tmp/data-tournaments"
-    Path.join(home, "judgements.db")
-  end
-
-  # Catalog.query/2 shape: readonly open, busy_timeout; missing tables raise
-  # inside prepare, get caught, and callers translate to empty results.
-  defp query(sql, params) do
-    if not File.exists?(db_path()) do
-      {:error, :no_db}
-    else
-      {:ok, conn} = Sqlite3.open(db_path(), mode: :readonly)
-
-      try do
-        :ok = Sqlite3.execute(conn, "PRAGMA busy_timeout = 5000")
-        {:ok, stmt} = Sqlite3.prepare(conn, sql)
-        :ok = Sqlite3.bind(stmt, params)
-        rows = collect(conn, stmt, [])
-        Sqlite3.release(conn, stmt)
-        {:ok, Enum.reverse(rows)}
-      catch
-        kind, value -> {:error, {kind, value}}
-      after
-        Sqlite3.close(conn)
-      end
-    end
-  end
-
-  defp collect(conn, stmt, acc) do
-    case Sqlite3.step(conn, stmt) do
-      {:row, row} -> collect(conn, stmt, [row | acc])
-      :done -> acc
-    end
-  end
+  defp query(sql, params), do: Db.query(sql, params)
 end

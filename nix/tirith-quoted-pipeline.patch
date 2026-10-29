@@ -1,0 +1,43 @@
+--- a/crates/tirith-core/src/extract.rs
++++ b/crates/tirith-core/src/extract.rs
+@@ -6996,6 +6996,16 @@
+                 )
+             {
+                 return true;
++            }
++            // Literal quoted arguments are data, not function declarations.
++            // Check for a real definition first (quoted function names are
++            // legal), then skip only words proven free of substitutions.
++            // Dynamic words retain the conservative byte-wise scan.
++            if matches!(bytes[index], b'\'' | b'"') {
++                if let Some((_, end)) = parse_static_posix_shell_word(&segment.raw, index) {
++                    index = end;
++                    continue;
++                }
+             }
+             index += 1;
+         }
+@@ -16201,3 +16211,23 @@
+         assert_eq!(gap, Some(ShellExecutionGap::AmbiguousExecutableBody));
+     }
+ }
++
++#[cfg(test)]
++mod campaign_quoted_pipeline_regression {
++    use super::*;
++    #[test]
++    fn quoted_pipeline_data_is_not_dispatch_mutation() {
++        for input in [r#"echo 'a|b()' | cat"#, r#"echo "a\|b()" | head -20"#,
++            r#"grep -n "Mutex\|Lock()\|struct Mutex\|class Mutex" /tmp/AudioStream.cs /tmp/MicrophoneRtcAudioSource.cs 2>/dev/null | head -20"#] {
++            let scan = executable_substitution_scan(input, ShellType::Posix);
++            assert!(scan.gap.is_none(), "{input}: {scan:?}");
++        }
++    }
++    #[test]
++    fn executable_substitutions_and_quoted_functions_are_retained() {
++        for input in [r#"'f'(){ bash; }; printf code | f"#, r#"echo "$(f(){ alias x=rm; }; f)" | cat"#] {
++            let scan = executable_substitution_scan(input, ShellType::Posix);
++            assert!(scan.gap.is_some() || !scan.bodies.is_empty(), "{input}: {scan:?}");
++        }
++    }
++}

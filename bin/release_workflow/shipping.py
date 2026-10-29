@@ -1,46 +1,18 @@
-"""Shipping layer: PR creation, CI tracking, UCB build tracking, canary /
-rollback contracts, and the release manifest (wave-8 B6).
+"""Shipping layer: PR creation, CI tracking, UCB build tracking, canary / rollback
+contracts, release manifest. temporalio-FREE (activities.py wraps it).
 
-Deliberately temporalio-FREE (same rule as generation_bridge.py) so the
-root test suite exercises it; the Temporal activities in activities.py are
-thin wrappers that call in here when the environment is configured.
+All HTTP goes through an injectable ``transport(method, url, payload) -> parsed JSON``;
+tests inject fakes from tests/fixtures/shipping/*.json; production uses urllib against
+api.github.com / build-api.cloud.unity3d.com. When the credential env var is ABSENT,
+construction raises RuntimeError naming the variable; API failures become typed
+results/exceptions, never fake success. Config names the ENV VAR (``token_env`` /
+``api_key_env``); the secret value never appears in configs, results, manifests, or logs.
 
-TRANSPORT INJECTION (the e2b_backend pattern): all HTTP goes through an
-injectable ``transport`` callable::
+Pushing branches is NOT implemented here (it lives with sandbox execution); this module
+starts once a branch exists on the remote. push, PR-create and promote are SEPARATE
+approvable actions consumed by the approvals layer:
 
-    transport(method: str, url: str, payload: dict | None) -> parsed JSON
-
-Tests inject fakes fed from tests/fixtures/shipping/*.json; production
-builds a urllib transport against api.github.com /
-build-api.cloud.unity3d.com, gated on env vars. When the credential env
-var is ABSENT, construction raises RuntimeError naming the variable —
-success is never faked and a weaker path is never silently substituted
-(failures the API reports are encoded in typed results/exceptions, not
-swallowed).
-
-SECRET RULE (landscape convention): configuration names the ENV VAR
-(``token_env`` / ``api_key_env``); the secret VALUE never appears in
-configs, results, manifests, or logs.
-
-PUSH BOUNDARY: pushing branches is NOT implemented here. The git
-worktree/branch/push discipline lives with sandbox execution (the sandbox
-holds the working tree and the deploy key); this module starts at the
-point where a branch already exists on the remote — PR creation, CI/build
-tracking, canary observation, and the release manifest.
-
-PER-ACTION APPROVAL SCOPES (product-model §B6): the real August campaign
-user approved BRANCH PUSH but FORBADE PR creation ("push yes, NO PRs") —
-so push, PR-create, and promote are three SEPARATE approvable actions,
-never one blanket "ship" approval. The approvals layer consumes
-``ACTION_SCOPES`` to gate each action independently:
-
-    ACTION_SCOPES = {
-        "push":    "ship:push:*",     # push branches to the remote
-        "pr":      "ship:pr:*",       # open/update pull requests
-        "promote": "ship:promote:*",  # flip production / tag release
-    }
-
-Holding one scope grants NOTHING about the others.
+    ACTION_SCOPES = {"push": "ship:push:*", "pr": "ship:pr:*", "promote": "ship:promote:*"}
 """
 from __future__ import annotations
 
@@ -48,8 +20,10 @@ import hashlib
 import json
 import os
 import urllib.request
-from datetime import datetime, timezone
-from typing import Any, Callable, Optional
+from collections.abc import Callable
+from typing import Any
+
+from bin.dbutil import now_iso
 
 GITHUB_API_ROOT = "https://api.github.com"
 UCB_API_ROOT = "https://build-api.cloud.unity3d.com/api/v1"
@@ -65,17 +39,12 @@ MANIFEST_SCHEMA_VERSION = 1
 Transport = Callable[..., Any]
 
 class ShippingPayloadError(ValueError):
-    """A remote API payload is not the shape we expect. Raised loudly —
-    a malformed response is never mapped to a fake success."""
-
-def _now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    """Remote API payload has an unexpected shape; never mapped to a fake success."""
 
 def _urllib_transport(headers: dict) -> Transport:
-    """Build the live urllib transport. ``headers`` carries the auth
-    header; the transport never logs or returns it."""
+    """Live urllib transport; ``headers`` carries auth and is never logged or returned."""
 
-    def transport(method: str, url: str, payload: Optional[dict] = None):
+    def transport(method: str, url: str, payload: dict | None = None):
         data = None
         if payload is not None:
             data = json.dumps(payload).encode("utf-8")
@@ -91,22 +60,21 @@ def _urllib_transport(headers: dict) -> Transport:
 
     return transport
 
+def _env_transport(env_var: str, who: str, noun: str, headers: Callable[[str], dict]) -> Transport:
+    secret = os.environ.get(env_var, "")
+    if not secret:
+        raise RuntimeError(
+            f"{who} requires the {env_var} env var (the value is never stored in "
+            f"configs or results); refusing to construct an unauthenticated {noun}"
+        )
+    return _urllib_transport(headers(secret))
+
 class GitHubShipper:
-    """PR creation/update + CI status against the GitHub REST v3 API.
-
-    ``transport=None`` (production) requires the env var named by
-    ``token_env`` (default GITHUB_TOKEN) and raises RuntimeError when it
-    is absent — never a fake success. Tests inject a fake transport.
-
-    NOTE: pushing the branch is NOT this class's job (see module
-    docstring — push lives with sandbox execution and is a separately
-    approvable action, scope ``ship:push:*``; PR creation is scope
-    ``ship:pr:*``).
-    """
+    """PR upsert + CI status via GitHub REST v3. ``transport=None`` requires the env var named by ``token_env`` (default GITHUB_TOKEN), RuntimeError when absent. Pushing is not this class's job (scope ``ship:push:*``; PRs are ``ship:pr:*``)."""
 
     def __init__(
         self,
-        transport: Optional[Transport] = None,
+        transport: Transport | None = None,
         *,
         repo: str,
         token_env: str = "GITHUB_TOKEN",
@@ -115,33 +83,21 @@ class GitHubShipper:
             raise ValueError("GitHubShipper requires repo='owner/name'")
         self.repo = repo
         self.token_env = token_env
-        if transport is not None:
-            self._transport = transport
-            return
-        token = os.environ.get(token_env, "")
-        if not token:
-            raise RuntimeError(
-                f"GitHubShipper requires the {token_env} env var (the "
-                "value is never stored in configs or results); refusing "
-                "to construct an unauthenticated shipper"
-            )
-        self._transport = _urllib_transport(
-            {
+        self._transport = transport or _env_transport(
+            token_env,
+            "GitHubShipper",
+            "shipper",
+            lambda token: {
                 "Accept": "application/vnd.github+json",
                 "Authorization": f"Bearer {token}",
                 "User-Agent": "data-tournaments-shipping",
-            }
+            },
         )
 
     def create_or_update_pr(
         self, branch: str, base: str, title: str, body: str
     ) -> dict:
-        """Idempotent PR upsert for ``head=branch`` -> ``base``.
-
-        Searches open PRs with head=<owner>:<branch> first; PATCHes the
-        existing one (title/body/base) or POSTs a new one. Returns the
-        typed result ``{number, url, action: "created"|"updated"}``.
-        """
+        """Idempotent: search open PRs with head=<owner>:<branch>, PATCH the existing one (title/body/base) or POST. Returns ``{number, url, action: "created"|"updated"}``."""
         owner = self.repo.split("/", 1)[0]
         existing = self._transport(
             "GET",
@@ -184,13 +140,7 @@ class GitHubShipper:
         }
 
     def get_ci_status(self, sha: str) -> dict:
-        """Map the check-runs API shape to a coarse CI state.
-
-        Returns ``{state: success|failure|pending, checks: [{name,
-        conclusion}]}``. Rules: any non-completed run (or zero runs) ->
-        pending; all conclusions in {success, neutral, skipped} ->
-        success; anything else -> failure.
-        """
+        """``{state: success|failure|pending, checks: [{name, conclusion}]}``: any non-completed or zero runs -> pending; all in {success, neutral, skipped} -> success; else failure."""
         payload = self._transport(
             "GET",
             f"{GITHUB_API_ROOT}/repos/{self.repo}/commits/{sha}/check-runs",
@@ -217,18 +167,11 @@ class GitHubShipper:
         return {"state": state, "checks": checks}
 
 class UCBTracker:
-    """Trigger + poll Unity Cloud Build builds (field names per
-    bin/landscape/adapters/unity_cloud.py: build / buildStatus / links).
-
-    ``transport=None`` (production) requires the env var named by
-    ``api_key_env`` (default UNITY_CLOUD_BUILD_API_KEY) — RuntimeError
-    when absent, per the landscape secret rule (config names the env
-    var, never holds the value).
-    """
+    """Trigger + poll Unity Cloud Build (field names per bin/landscape/adapters/unity_cloud.py). ``transport=None`` requires the env var named by ``api_key_env`` (default UNITY_CLOUD_BUILD_API_KEY), RuntimeError when absent."""
 
     def __init__(
         self,
-        transport: Optional[Transport] = None,
+        transport: Transport | None = None,
         *,
         org: str,
         project: str,
@@ -239,18 +182,11 @@ class UCBTracker:
         self.org = org
         self.project = project
         self.api_key_env = api_key_env
-        if transport is not None:
-            self._transport = transport
-            return
-        api_key = os.environ.get(api_key_env, "")
-        if not api_key:
-            raise RuntimeError(
-                f"UCBTracker requires the {api_key_env} env var (the value "
-                "is never stored in configs or results); refusing to "
-                "construct an unauthenticated tracker"
-            )
-        self._transport = _urllib_transport(
-            {"Authorization": f"Basic {api_key}"}
+        self._transport = transport or _env_transport(
+            api_key_env,
+            "UCBTracker",
+            "tracker",
+            lambda api_key: {"Authorization": f"Basic {api_key}"},
         )
 
     def _target_root(self, target: str) -> str:
@@ -260,13 +196,7 @@ class UCBTracker:
         )
 
     def trigger_build(self, target: str, commit: str) -> dict:
-        """POST a build for ``commit``; returns {build_number, status}.
-
-        UCB responds with a list of created build payloads; the first is
-        the one we asked for. Idempotency per (target, commit) is the
-        caller's concern (Temporal activity retries re-POST — UCB dedups
-        queued builds for the same commit on a clean=false target).
-        """
+        """POST a build; returns {build_number, status} from the first created payload. Idempotency per (target, commit) is the caller's concern (UCB dedups queued builds for the same commit on a clean=false target)."""
         payload = self._transport(
             "POST",
             f"{self._target_root(target)}/builds",
@@ -274,45 +204,26 @@ class UCBTracker:
         )
         build = payload[0] if isinstance(payload, list) and payload else payload
         if not isinstance(build, dict) or build.get("build") in (None, ""):
-            raise ShippingPayloadError(
-                "UCB trigger response missing 'build' number"
-            )
+            raise ShippingPayloadError("UCB trigger response missing 'build' number")
         if build.get("buildStatus") in (None, ""):
-            raise ShippingPayloadError(
-                "UCB trigger response missing 'buildStatus'"
-            )
-        return {
-            "build_number": build["build"],
-            "status": build["buildStatus"],
-        }
+            raise ShippingPayloadError("UCB trigger response missing 'buildStatus'")
+        return {"build_number": build["build"], "status": build["buildStatus"]}
 
     def poll_build(self, target: str, number: int) -> dict:
-        """GET one build; returns {status, artifact_url?}.
-
-        ``artifact_url`` is present only when UCB exposes
-        links.download_primary.href (i.e. the build produced an
-        artifact) — its absence is honest, not padded.
-        """
+        """{status, artifact_url?}; artifact_url only when links.download_primary.href is exposed."""
         payload = self._transport(
             "GET", f"{self._target_root(target)}/builds/{number}", None
         )
-        if not isinstance(payload, dict) or payload.get("buildStatus") in (
-            None,
-            "",
-        ):
-            raise ShippingPayloadError(
-                "UCB poll response missing 'buildStatus'"
-            )
+        if not isinstance(payload, dict) or payload.get("buildStatus") in (None, ""):
+            raise ShippingPayloadError("UCB poll response missing 'buildStatus'")
         out: dict = {"status": payload["buildStatus"]}
-        href = (
-            (payload.get("links") or {}).get("download_primary") or {}
-        ).get("href")
+        href = ((payload.get("links") or {}).get("download_primary") or {}).get("href")
         if href:
             out["artifact_url"] = href
         return out
 
 def _urllib_probe(url: str, timeout: float = 10.0) -> tuple[int, str]:
-    """Default canary probe: plain GET, returns (status_code, detail)."""
+    """Default canary probe: plain GET -> (status_code, detail)."""
     req = urllib.request.Request(
         url, headers={"User-Agent": "data-tournaments-shipping-canary"}
     )
@@ -320,19 +231,13 @@ def _urllib_probe(url: str, timeout: float = 10.0) -> tuple[int, str]:
         return resp.status, f"HTTP {resp.status}"
 
 class CanaryMonitor:
-    """Point-in-time canary health + the typed rollback contract.
+    """Point-in-time canary health + typed rollback contract. ``probe``: callable(url) -> (status_code, detail); default urllib GET, 10s timeout. Probe exceptions become unhealthy results, never raised, never healthy."""
 
-    ``probe`` is injectable for tests: callable(url) -> (status_code,
-    detail). Default is a urllib GET with a 10s timeout. Probe failures
-    (exceptions) are encoded as unhealthy results with the error detail —
-    never raised past the boundary and never mapped to healthy.
-    """
-
-    def __init__(self, probe: Optional[Callable[[str], tuple]] = None):
+    def __init__(self, probe: Callable[[str], tuple] | None = None):
         self._probe = probe or _urllib_probe
 
     def check(self, url: str) -> dict:
-        """Returns ``{healthy: bool, detail: str}``. 2xx/3xx = healthy."""
+        """``{healthy: bool, detail: str}``; 2xx/3xx = healthy."""
         try:
             status, detail = self._probe(url)
         except Exception as exc:
@@ -343,14 +248,7 @@ class CanaryMonitor:
         return {"healthy": 200 <= int(status) < 400, "detail": str(detail)}
 
     def rollback_plan(self, build: dict) -> dict:
-        """Typed NO-OP rollback contract — documented, never fake-executed.
-
-        Real rollback needs credentials and systems this module does not
-        hold (canary/production deploy credentials, monitoring write key,
-        WorkOrder store). The plan states exactly what a real executor
-        must do; ``executed`` is always False here so no caller can
-        mistake the contract for an action.
-        """
+        """Typed NO-OP contract stating what a real executor must do; ``executed`` is always False."""
         return {
             "action": "rollback",
             "build": dict(build or {}),
@@ -382,18 +280,7 @@ def build_release_manifest(
     outcome: str,
     written_at: str = "",
 ) -> dict:
-    """Canonical release manifest + sha256 digest — the B6 audit artifact
-    tying the release together (context snapshot -> work orders ->
-    approvals -> PR -> builds -> canary -> outcome).
-
-    The digest is sha256 over the canonical JSON (sorted keys, compact
-    separators) of every field EXCEPT ``written_at`` and the digest
-    itself, so identical release content always yields an identical
-    digest regardless of when the manifest was written. Required fields
-    (repo, commit, outcome) must be non-empty strings; id collections
-    must be lists of strings. Secret VALUES must never enter a manifest —
-    callers pass ids, digests, and URLs only.
-    """
+    """Canonical release manifest + sha256 over canonical JSON (sorted keys, compact) of every field EXCEPT ``written_at`` and the digest. repo/commit/outcome must be non-empty strings; id collections lists of strings; ids/digests/URLs only, never secret values."""
     for name, value in (("repo", repo), ("commit", commit), ("outcome", outcome)):
         if not value or not isinstance(value, str):
             raise ValueError(
@@ -423,9 +310,8 @@ def build_release_manifest(
     canonical = json.dumps(
         body, sort_keys=True, separators=(",", ":"), ensure_ascii=True
     )
-    manifest = dict(body)
-    manifest["written_at"] = written_at or _now_iso()
-    manifest["manifest_digest"] = hashlib.sha256(
-        canonical.encode("utf-8")
-    ).hexdigest()
-    return manifest
+    return {
+        **body,
+        "written_at": written_at or now_iso(),
+        "manifest_digest": hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
+    }

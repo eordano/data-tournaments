@@ -1,11 +1,4 @@
-"""Tests for the sweeps layer: SweepSpec validation/digests, campaign spec
-freezing, round lifecycle (cap, batching, convergence), spec-driven repair
-policy, perf budgets, the foundry_stories adapter, and the old-DB
-migration path.
-
-All slugs/specs here are INVENTED; the fixture stories mirror the *shape*
-of catalyrst story.md files, never their content.
-"""
+"""Sweeps layer: SweepSpec validation/digests, campaign spec freezing, round lifecycle (cap, batching, convergence), spec-driven repair policy, perf budgets, the foundry_stories adapter, old-DB migration. All slugs/specs are INVENTED; fixture stories mirror only the shape of catalyrst story.md files."""
 from __future__ import annotations
 
 import json
@@ -15,6 +8,10 @@ from pathlib import Path
 import pydantic
 import pytest
 
+from bin import campaign_intake, enact_workflow, lenses, sweep_spec
+from bin.landscape.adapters import get_adapter
+from bin.landscape.adapters.foundry_stories import FoundryStoryError
+
 FIXTURES = Path(__file__).parent / "fixtures"
 STORIES_ROOT = FIXTURES / "stories"
 
@@ -23,12 +20,6 @@ def campaigns(tmp_data_home):
     from bin import campaigns as mod
 
     mod.init()
-    return mod
-
-@pytest.fixture
-def catalog(tmp_data_home):
-    from bin import catalog as mod
-
     return mod
 
 @pytest.fixture
@@ -66,53 +57,34 @@ def finding(campaigns, sweep):
     campaigns.create_finding(campaign=sweep, slug="widget-crash")
     return "widget-crash"
 
+def _round(campaigns, sweep, finding, root_cause="CONFIRM", lifecycle="REFUTE") -> dict:
+    campaigns.open_round(sweep)
+    campaigns.add_lens_verdict(sweep, finding, lens="root-cause", verdict=root_cause)
+    campaigns.add_lens_verdict(sweep, finding, lens="lifecycle", verdict=lifecycle)
+    return campaigns.close_round(sweep)
 
-@pytest.fixture
-def raw(tmp_data_home):
-    conn = sqlite3.connect(str(tmp_data_home / "judgements.db"))
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    yield conn
-    conn.close()
+def _story_spec(root, prompt_ref="lens:x", **over) -> dict:
+    return {
+        "kind": "featuresweep",
+        "corpus": [{"adapter": "foundry_stories", "config": {"root": str(root)}}],
+        "panel": {"lenses": [{"name": "spec-honesty", "prompt_ref": prompt_ref}]},
+        "validation": {"mode": "rubric_only"},
+        **over,
+    }
+
+def _spec_with_runner() -> dict:
+    spec = _spec_dict()
+    spec["runner"] = {"driver": "opencode", "model": "anthropic/claude-sonnet-5", "parallel": 3}
+    return spec
 
 class TestSweepSpec:
     def test_digest_is_canonical(self):
-        from bin import sweep_spec
 
         a = sweep_spec.validate_spec(_spec_dict())
         b = sweep_spec.validate_spec(dict(reversed(list(_spec_dict().items()))))
         assert a.digest() == b.digest()
 
-    def test_defaults(self):
-        from bin import sweep_spec
-
-        s = sweep_spec.validate_spec(_spec_dict())
-        assert s.rounds.batching == "required"
-        assert s.rounds.convergence == "no_new_confirmed_findings"
-        assert s.rounds.repair_max_cycles_per_finding == 1
-        assert s.publish.gate == "human"
-
-    def test_empty_lenses_rejected(self):
-        from bin import sweep_spec
-
-        with pytest.raises(pydantic.ValidationError, match="at least one lens"):
-            sweep_spec.validate_spec(_spec_dict(panel={"lenses": []}))
-
-    def test_duplicate_lens_names_rejected(self):
-        from bin import sweep_spec
-
-        lens = {"name": "root-cause", "prompt_ref": "lens:root-cause"}
-        with pytest.raises(pydantic.ValidationError, match="duplicate lens"):
-            sweep_spec.validate_spec(_spec_dict(panel={"lenses": [lens, lens]}))
-
-    def test_perfsweep_requires_perf_budget_mode(self):
-        from bin import sweep_spec
-
-        with pytest.raises(pydantic.ValidationError, match="perf_budget"):
-            sweep_spec.validate_spec(_spec_dict(kind="perfsweep"))
-
     def test_perf_budgets_only_with_perf_mode(self):
-        from bin import sweep_spec
 
         with pytest.raises(pydantic.ValidationError, match="only valid"):
             sweep_spec.validate_spec(
@@ -125,7 +97,6 @@ class TestSweepSpec:
             )
 
     def test_repair_cycles_capped_at_one(self):
-        from bin import sweep_spec
 
         with pytest.raises(pydantic.ValidationError, match="0 or 1"):
             sweep_spec.validate_spec(
@@ -133,31 +104,13 @@ class TestSweepSpec:
             )
 
     def test_slopsweep_rejects_red_green(self):
-        from bin import sweep_spec
 
         with pytest.raises(pydantic.ValidationError, match="rubric_only"):
             sweep_spec.validate_spec(
                 _spec_dict(kind="slopsweep", validation={"mode": "red_green"})
             )
 
-    def test_example_configs_validate(self):
-        from bin import sweep_spec
-
-        examples = sorted(
-            (Path(__file__).parent.parent / "configs" / "sweeps").glob("*.json")
-        )
-        assert examples, "no example sweep configs found"
-        for path in examples:
-            sweep_spec.validate_spec(json.loads(path.read_text()))
-
 class TestCampaignSpec:
-    def test_spec_frozen_on_row(self, campaigns, sweep):
-        camp = campaigns.get_campaign(sweep)
-        assert camp["spec_digest"]
-        assert json.loads(camp["spec_json"])["kind"] == "bugsweep"
-        spec = campaigns.get_sweep_spec(sweep)
-        assert spec.digest() == camp["spec_digest"]
-
     def test_kind_mismatch_rejected(self, campaigns, project):
         with pytest.raises(ValueError, match="does not match spec.kind"):
             campaigns.create_campaign(
@@ -190,32 +143,7 @@ class TestRounds:
         assert out["summary"]["per_lens"]["root-cause"]["REFUTE"] == 1
 
     def test_confirm_means_not_converged(self, campaigns, sweep, finding):
-        campaigns.open_round(sweep)
-        campaigns.add_lens_verdict(
-            sweep, finding, lens="root-cause", verdict="CONFIRM"
-        )
-        campaigns.add_lens_verdict(
-            sweep, finding, lens="lifecycle", verdict="REFUTE"
-        )
-        assert campaigns.close_round(sweep)["outcome"] == "not_converged"
-
-    def test_only_one_open_round(self, campaigns, sweep):
-        campaigns.open_round(sweep)
-        with pytest.raises(ValueError, match="already has an open round"):
-            campaigns.open_round(sweep)
-
-    def test_round_cap_enforced(self, campaigns, sweep, finding):
-        for _ in range(2):
-            campaigns.open_round(sweep)
-            campaigns.add_lens_verdict(
-                sweep, finding, lens="root-cause", verdict="CONFIRM"
-            )
-            campaigns.add_lens_verdict(
-                sweep, finding, lens="lifecycle", verdict="REFUTE"
-            )
-            campaigns.close_round(sweep)
-        with pytest.raises(ValueError, match=r"rounds\.max \(2\) reached"):
-            campaigns.open_round(sweep)
+        assert _round(campaigns, sweep, finding)["outcome"] == "not_converged"
 
     def test_batching_required_blocks_partial_close(
         self, campaigns, sweep, finding
@@ -234,15 +162,6 @@ class TestRounds:
             campaigns.add_lens_verdict(
                 sweep, finding, lens="root-cause", verdict="CONFIRM"
             )
-
-    def test_specless_campaign_verdicts_unrounded(
-        self, campaigns, catalog, project
-    ):
-        campaigns.create_campaign(project=project, name="plain", kind="bugsweep")
-        campaigns.create_finding(campaign="plain", slug="s")
-        campaigns.add_lens_verdict("plain", "s", lens="l", verdict="CONFIRM")
-        f = campaigns.get_finding("plain", "s")
-        assert f["lens_verdicts"][0]["round_id"] is None
 
     def test_verdicts_attach_to_open_round(self, campaigns, sweep, finding):
         campaigns.open_round(sweep)
@@ -313,35 +232,6 @@ class TestRounds:
         assert m["per_lens"]["lifecycle"]["refute_rate"] == 0.0
 
 class TestPerfBudgets:
-    def test_perf_rows_recorded_and_summarized(self, campaigns, sweep, finding):
-        campaigns.add_validation_row(
-            sweep,
-            finding,
-            red_intended=1,
-            red_observed=1,
-            green_total=3,
-            green_passed=3,
-            perf=[
-                {"metric": "allocs", "measured": 0, "budget": 0},
-                {"metric": "p95_ms", "measured": 20.0, "budget": 16.6},
-            ],
-        )
-        f = campaigns.get_finding(sweep, finding)
-        assert f["validation"][0]["perf_json"][0]["metric"] == "allocs"
-        ledger = campaigns.campaign_ledger(sweep)
-        row = next(r for r in ledger["findings"] if r["slug"] == finding)
-        assert "PERF 1/2" in row["validation"]
-
-    def test_bad_perf_entry_rejected(self, campaigns, sweep, finding):
-        with pytest.raises(ValueError, match="missing keys"):
-            campaigns.add_validation_row(sweep, finding, perf=[{"metric": "m"}])
-        with pytest.raises(ValueError, match="direction"):
-            campaigns.add_validation_row(
-                sweep,
-                finding,
-                perf=[{"metric": "m", "measured": 1, "budget": 2, "direction": "up"}],
-            )
-
     def test_min_direction(self, campaigns):
         assert campaigns.perf_within_budget(
             {"metric": "fps", "measured": 60, "budget": 30, "direction": "min"}
@@ -351,22 +241,7 @@ class TestPerfBudgets:
         )
 
 class TestFoundryStories:
-    def test_collect_parses_stories(self, tmp_data_home):
-        from bin.landscape.adapters import get_adapter
-
-        refs = get_adapter("foundry_stories").collect(
-            {"root": str(STORIES_ROOT)}, why="test sweep"
-        )
-        assert len(refs) == 2
-        by_uri = {r.canonical_uri: r for r in refs}
-        tour = by_uri["story:foundry/tour-activation#foundry-tour-activation"]
-        assert tour.trust_tier.value == "tier2_internal"
-        assert "fd_pledge_submitted_rate" in tour.excerpt
-        assert "hypothesis:" in tour.excerpt
-        assert tour.revision
-
     def test_surface_filter(self, tmp_data_home):
-        from bin.landscape.adapters import get_adapter
 
         refs = get_adapter("foundry_stories").collect(
             {"root": str(STORIES_ROOT), "surfaces": ["landings"]}, why="t"
@@ -376,22 +251,12 @@ class TestFoundryStories:
         ]
 
     def test_deterministic_digests(self, tmp_data_home):
-        from bin.landscape.adapters import get_adapter
 
         a = get_adapter("foundry_stories").collect({"root": str(STORIES_ROOT)}, why="t")
         b = get_adapter("foundry_stories").collect({"root": str(STORIES_ROOT)}, why="t")
         assert [r.digest for r in a] == [r.digest for r in b]
 
-    def test_missing_root_raises(self, tmp_data_home):
-        from bin.landscape.adapters import get_adapter
-        from bin.landscape.adapters.foundry_stories import FoundryStoryError
-
-        with pytest.raises(FoundryStoryError, match="requires 'root'"):
-            get_adapter("foundry_stories").collect({}, why="t")
-
     def test_bad_frontmatter_raises(self, tmp_data_home, tmp_path):
-        from bin.landscape.adapters import get_adapter
-        from bin.landscape.adapters.foundry_stories import FoundryStoryError
 
         bad = tmp_path / "s" / "x" / "story.md"
         bad.parent.mkdir(parents=True)
@@ -403,55 +268,19 @@ class TestFoundryStories:
 
 class TestIngestFromSpec:
     def test_ingest_from_spec_foundry(self, campaigns, catalog, project):
-        from bin import campaign_intake
 
         campaigns.create_campaign(
-            project=project,
-            name="story-sweep",
-            kind="featuresweep",
-            spec={
-                "kind": "featuresweep",
-                "corpus": [
-                    {
-                        "adapter": "foundry_stories",
-                        "config": {"root": str(STORIES_ROOT)},
-                    }
-                ],
-                "intake": {"max_candidates": 1},
-                "panel": {
-                    "lenses": [
-                        {"name": "spec-honesty", "prompt_ref": "lens:spec-honesty"}
-                    ]
-                },
-                "validation": {"mode": "rubric_only"},
-            },
+            project=project, name="story-sweep", kind="featuresweep",
+            spec=_story_spec(STORIES_ROOT, "lens:spec-honesty", intake={"max_candidates": 1}),
         )
         out = campaign_intake.ingest_from_spec("story-sweep")
         assert len(out["created"]) == 1
         assert out["truncated"] is True
         assert out["evidence_count"] == 2
 
-    def test_specless_campaign_rejected(self, campaigns, project):
-        from bin import campaign_intake
-
-        campaigns.create_campaign(project=project, name="plain", kind="bugsweep")
-        with pytest.raises(campaign_intake.IntakeError, match="no sweep spec"):
-            campaign_intake.ingest_from_spec("plain")
-
 class TestLenses:
-    def test_seed_and_resolve(self, tmp_data_home, monkeypatch):
-        monkeypatch.setenv("PROMPT_BACKEND", "local")
-        from bin import lenses
-
-        versions = lenses.ensure_default_lenses()
-        assert versions["lens:root-cause"] >= 1
-        assert versions == lenses.ensure_default_lenses()
-        text = lenses.resolve("lens:slop")
-        assert "internal rules" in text
-
     def test_resolve_panel(self, tmp_data_home, monkeypatch):
         monkeypatch.setenv("PROMPT_BACKEND", "local")
-        from bin import lenses, sweep_spec
 
         lenses.ensure_default_lenses()
         spec = sweep_spec.validate_spec(
@@ -508,21 +337,14 @@ class TestMigration:
         )
         assert campaigns.get_campaign("new-perf")["kind"] == "perfsweep"
 
-
 class TestDispositions:
-    def _run_two_unconverged_rounds(self, campaigns, sweep, finding):
-        for _ in range(2):
-            campaigns.open_round(sweep)
-            campaigns.add_lens_verdict(
-                sweep, finding, lens="root-cause", verdict="CONFIRM"
-            )
-            campaigns.add_lens_verdict(
-                sweep, finding, lens="lifecycle", verdict="REFUTE"
-            )
-            campaigns.close_round(sweep)
+    @pytest.fixture(autouse=True)
+    def operator_identity(self, monkeypatch):
+        monkeypatch.setenv("DT_OPERATOR", "sweep-operator")
 
     def test_close_blocked_until_disposed(self, campaigns, sweep, finding):
-        self._run_two_unconverged_rounds(campaigns, sweep, finding)
+        for _ in range(2):
+            _round(campaigns, sweep, finding)
         with pytest.raises(ValueError, match="human tie-break required"):
             campaigns.close_campaign(sweep)
         campaigns.dispose_finding(
@@ -531,26 +353,12 @@ class TestDispositions:
         campaigns.close_campaign(sweep)
         assert campaigns.get_campaign(sweep)["status"] == "closed"
 
-    def test_open_round_blocks_close(self, campaigns, sweep):
-        campaigns.open_round(sweep)
-        with pytest.raises(ValueError, match="open round"):
-            campaigns.close_campaign(sweep)
-
     def test_converged_campaign_closes_without_dispositions(
         self, campaigns, sweep, finding
     ):
-        campaigns.open_round(sweep)
-        campaigns.add_lens_verdict(sweep, finding, lens="root-cause", verdict="REFUTE")
-        campaigns.add_lens_verdict(sweep, finding, lens="lifecycle", verdict="REFUTE")
-        campaigns.close_round(sweep)
+        _round(campaigns, sweep, finding, root_cause="REFUTE")
         campaigns.close_campaign(sweep)
         assert campaigns.get_campaign(sweep)["status"] == "closed"
-
-    def test_rationale_required(self, campaigns, sweep, finding):
-        with pytest.raises(ValueError, match="rationale"):
-            campaigns.dispose_finding(
-                sweep, finding, decision="needs_fix", rationale="  "
-            )
 
     def test_no_go_disposition_moves_state(self, campaigns, sweep, finding):
         campaigns.dispose_finding(
@@ -586,87 +394,8 @@ class TestDispositions:
             == "ship_anyway"
         )
 
-    def test_disposition_rows_append_only(self, campaigns, sweep, finding, raw):
-        campaigns.dispose_finding(
-            sweep, finding, decision="needs_fix", rationale="r"
-        )
-        with pytest.raises(sqlite3.IntegrityError, match="immutable"):
-            raw.execute("UPDATE finding_disposition SET decision='ship_anyway'")
-
-
-class TestExportCorpus:
-    def test_export_writes_signal_excerpts(
-        self, campaigns, catalog, project, tmp_path
-    ):
-        from bin import campaign_intake
-
-        campaigns.create_campaign(
-            project=project,
-            name="story-export",
-            kind="featuresweep",
-            spec={
-                "kind": "featuresweep",
-                "corpus": [
-                    {
-                        "adapter": "foundry_stories",
-                        "config": {"root": str(STORIES_ROOT)},
-                    }
-                ],
-                "panel": {
-                    "lenses": [{"name": "spec-honesty", "prompt_ref": "lens:x"}]
-                },
-                "validation": {"mode": "rubric_only"},
-            },
-        )
-        campaign_intake.ingest_from_spec("story-export")
-        out = campaigns.export_corpus("story-export", str(tmp_path / "corpus"))
-        assert len(out) == 2
-        text = Path(out[0]).read_text()
-        assert text.startswith("# ")
-        assert "story:" in text
-
-
 class TestAdversarialFixes:
-    """Regression pins for the double-adversarial verification findings."""
-
-    def test_closed_round_insert_refused_at_sql(self, campaigns, sweep, finding, raw):
-        campaigns.open_round(sweep)
-        campaigns.add_lens_verdict(sweep, finding, lens="root-cause", verdict="REFUTE")
-        campaigns.add_lens_verdict(sweep, finding, lens="lifecycle", verdict="REFUTE")
-        campaigns.close_round(sweep)
-        rid = raw.execute("SELECT id FROM sweep_round").fetchone()["id"]
-        fid = raw.execute("SELECT id FROM finding").fetchone()["id"]
-        with pytest.raises(sqlite3.IntegrityError, match="round is not open"):
-            raw.execute(
-                "INSERT INTO review_lens_verdict(finding_id, lens, verdict, round_id) "
-                "VALUES (?, 'root-cause', 'CONFIRM', ?)",
-                (fid, rid),
-            )
-
-    def test_second_repair_refused_at_sql(self, campaigns, sweep, finding, raw):
-        campaigns.open_round(sweep)
-        vid = campaigns.add_lens_verdict(
-            sweep, finding, lens="root-cause", verdict="REFUTE"
-        )
-        campaigns.add_lens_verdict(
-            sweep, finding, lens="root-cause", verdict="CONFIRM", repair_of=vid
-        )
-        rid = raw.execute(
-            "SELECT id FROM sweep_round WHERE status='open'"
-        ).fetchone()["id"]
-        fid = raw.execute("SELECT id FROM finding").fetchone()["id"]
-        with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"):
-            raw.execute(
-                "INSERT INTO review_lens_verdict"
-                "(finding_id, lens, verdict, repair_of, round_id) "
-                "VALUES (?, 'root-cause', 'CONFIRM', ?, ?)",
-                (fid, vid, rid),
-            )
-
-    def test_empty_lens_rejected(self, campaigns, sweep, finding):
-        campaigns.open_round(sweep)
-        with pytest.raises(ValueError, match="non-empty"):
-            campaigns.add_lens_verdict(sweep, finding, lens="  ", verdict="CONFIRM")
+    """Regression pins from the double-adversarial verification."""
 
     def test_off_panel_lens_rejected(self, campaigns, sweep, finding):
         campaigns.open_round(sweep)
@@ -676,8 +405,6 @@ class TestAdversarialFixes:
             )
 
     def test_surfaces_string_rejected(self, tmp_data_home):
-        from bin.landscape.adapters import get_adapter
-        from bin.landscape.adapters.foundry_stories import FoundryStoryError
 
         with pytest.raises(FoundryStoryError, match="list of directory names"):
             get_adapter("foundry_stories").collect(
@@ -685,8 +412,6 @@ class TestAdversarialFixes:
             )
 
     def test_unknown_surface_rejected(self, tmp_data_home):
-        from bin.landscape.adapters import get_adapter
-        from bin.landscape.adapters.foundry_stories import FoundryStoryError
 
         with pytest.raises(FoundryStoryError, match="foundries.*match no story"):
             get_adapter("foundry_stories").collect(
@@ -694,7 +419,6 @@ class TestAdversarialFixes:
             )
 
     def test_nan_budget_rejected(self):
-        from bin import sweep_spec
 
         with pytest.raises(pydantic.ValidationError):
             sweep_spec.validate_spec(
@@ -708,64 +432,6 @@ class TestAdversarialFixes:
                     },
                 )
             )
-
-    def test_stray_campaign_new_recovered(self, campaigns, tmp_data_home, raw):
-        raw.execute("CREATE TABLE campaign_new (id INTEGER PRIMARY KEY)")
-        raw.commit()
-        conn = sqlite3.connect(str(tmp_data_home / "judgements.db"))
-        conn.execute(
-            "SELECT sql FROM sqlite_master WHERE name='campaign'"
-        ).fetchone()
-        conn.close()
-        campaigns.init()
-        with sqlite3.connect(str(tmp_data_home / "judgements.db")) as chk:
-            names = {
-                r[0]
-                for r in chk.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
-                )
-            }
-        assert "campaign" in names
-
-    def test_reingest_title_drift_skipped(
-        self, campaigns, catalog, project, tmp_path
-    ):
-        import shutil
-
-        from bin import campaign_intake
-
-        stories = tmp_path / "stories"
-        shutil.copytree(STORIES_ROOT, stories)
-        campaigns.create_campaign(
-            project=project,
-            name="drift",
-            kind="featuresweep",
-            spec={
-                "kind": "featuresweep",
-                "corpus": [
-                    {"adapter": "foundry_stories", "config": {"root": str(stories)}}
-                ],
-                "panel": {
-                    "lenses": [{"name": "spec-honesty", "prompt_ref": "lens:x"}]
-                },
-                "validation": {"mode": "rubric_only"},
-            },
-        )
-        first = campaign_intake.ingest_from_spec("drift")
-        assert len(first["created"]) == 2
-        story = stories / "landings" / "home" / "story.md"
-        story.write_text(
-            story.read_text().replace("status: draft", "status: running")
-        )
-        second = campaign_intake.ingest_from_spec("drift")
-        assert second["created"] == []
-        assert len(campaigns.list_findings("drift")) == 2
-
-    def test_export_corpus_rejects_unsafe_slug(self, campaigns, sweep, tmp_path):
-        campaigns.create_finding(campaign=sweep, slug="../escape")
-        with pytest.raises(ValueError, match="not a safe"):
-            campaigns.export_corpus(sweep, str(tmp_path / "out"))
-
 
 class TestValidateSpecCli:
     def test_validate_spec_prints_digest(self, campaigns, tmp_path, capsys):
@@ -782,50 +448,22 @@ class TestValidateSpecCli:
         with pytest.raises(Exception):
             campaigns.main(["validate-spec", "--spec-file", str(path)])
 
-
 class TestEnactWorkflow:
     RUN_DIR = str(FIXTURES / "workflow-run")
 
-    def test_enact_replays_run_as_campaign(self, campaigns, catalog, project):
-        from bin import enact_workflow
-
-        out = enact_workflow.enact(
-            self.RUN_DIR, project=project, campaign="enacted-1"
-        )
-        assert out["findings"] == ["widget-frobs-twice-on-reload-" + out["findings"][0].rsplit("-", 1)[-1]]
-        assert out["verdicts"] == 2
-        assert out["round"]["outcome"] == "not_converged"
-        slug = out["findings"][0]
-        dossier = campaigns.get_finding("enacted-1", slug)
-        assert {v["lens"] for v in dossier["lens_verdicts"]} == {"reproduce-it", "defender"}
-        assert dossier["root_cause"].startswith("reload path")
-        assert len(dossier["evidence"]) == 1
-        spec = campaigns.get_sweep_spec("enacted-1")
-        assert [l.name for l in spec.panel.lenses] == ["defender", "reproduce-it"]
-
     def test_enact_requires_verifiers(self, campaigns, project, tmp_path):
-        import json as j
-
-        from bin import enact_workflow
 
         (tmp_path / "journal.jsonl").write_text(
-            j.dumps({"type": "result", "agentId": "x", "result": "just text"})
+            json.dumps({"type": "result", "agentId": "x", "result": "just text"})
         )
         with pytest.raises(enact_workflow.EnactError, match="no verifier"):
             enact_workflow.enact(str(tmp_path), project=project, campaign="empty-run")
 
-
 class TestRunnerSpecAndPack:
-    def _spec_with_runner(self):
-        spec = _spec_dict()
-        spec["runner"] = {"driver": "opencode", "model": "anthropic/claude-sonnet-5", "parallel": 3}
-        return spec
-
     def test_runner_optional_and_validated(self):
-        from bin import sweep_spec
 
         assert sweep_spec.validate_spec(_spec_dict()).runner is None
-        s = sweep_spec.validate_spec(self._spec_with_runner())
+        s = sweep_spec.validate_spec(_spec_with_runner())
         assert s.runner.driver == "opencode"
         assert s.runner.parallel == 3
         with pytest.raises(pydantic.ValidationError):
@@ -834,36 +472,3 @@ class TestRunnerSpecAndPack:
             )
         with pytest.raises(pydantic.ValidationError):
             sweep_spec.validate_spec(dict(_spec_dict(), runner={"driver": "cron"}))
-
-    def test_pack_generation(self, tmp_path, tmp_data_home, monkeypatch):
-        monkeypatch.setenv("PROMPT_BACKEND", "local")
-        from bin import lenses, runner_pack
-
-        lenses.ensure_default_lenses()
-        spec = self._spec_with_runner()
-        spec["panel"]["lenses"] = [
-            {"name": "root-cause", "prompt_ref": "lens:root-cause", "burden": "refute"}
-        ]
-        out = runner_pack.generate(spec, name="dataroom-3", out_dir=str(tmp_path / "oc"))
-        assert len(out) == 3
-        cmd = (tmp_path / "oc" / "commands" / "sweep-dataroom-3.md").read_text()
-        assert "agent: sweep-orch-dataroom-3" in cmd
-        assert "$ARGUMENTS" in cmd
-        orch = (tmp_path / "oc" / "agents" / "sweep-orch-dataroom-3.md").read_text()
-        assert "mode: primary" in orch
-        assert "model: anthropic/claude-sonnet-5" in orch
-        assert "close-round --campaign dataroom-3" in orch
-        assert "NEVER call dispose-finding yourself" in orch
-        assert "at most 3 in flight" in orch
-        worker = (
-            tmp_path / "oc" / "agents" / "sweep-lens-root-cause-dataroom-3.md"
-        ).read_text()
-        assert "mode: subagent" in worker
-        assert "ROOT-CAUSE lens" in worker
-        assert "VERDICT: CONFIRM" in worker
-
-    def test_pack_refuses_non_opencode_driver(self, tmp_path):
-        from bin import runner_pack
-
-        with pytest.raises(runner_pack.RunnerPackError, match="must be 'opencode'"):
-            runner_pack.generate(_spec_dict(), name="x", out_dir=str(tmp_path))

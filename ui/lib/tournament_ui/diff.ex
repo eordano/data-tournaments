@@ -1,38 +1,13 @@
 defmodule TournamentUi.Diff do
   @moduledoc """
-  Pure-Elixir unified-diff parser for the /branch-fixes/:id GitHub-style
-  patch view (operator-environment-v13 §5). No shell-outs, no regex over
-  attacker-controlled input beyond anchored header matching, and NEVER a
-  crash: the diff text is candidate-authored evidence, so any shape we
-  don't understand degrades — a malformed file section contributes what it
-  can, and a text with no recognizable file headers parses to `[]` (the
-  caller falls back to the raw escaped block).
-
-  `parse_unified/1` returns one map per file:
-
-      %{
-        path_old: "lib/foo.ex" | nil,
-        path_new: "lib/foo.ex" | nil,
-        status: :added | :deleted | :modified | :renamed,
-        additions: n,            # honest counts over the WHOLE section,
-        deletions: n,            # even past the per-file render cap
-        binary?: boolean,
-        truncated?: boolean,     # per-file line cap hit (#{2000} lines)
-        hunks: [
-          %{header: "@@ -1,4 +1,5 @@", old_start: 1, new_start: 1,
-            lines: [%{type: :add | :del | :ctx | :meta,
-                      old_no: n | nil, new_no: n | nil, text: "..."}]}
-        ]
-      }
-
-  Line numbering: `:ctx` carries both gutters, `:add` only the new
-  number, `:del` only the old one, `:meta` (`\\ No newline at end of
-  file`) neither. The per-file cap stops STORING lines but keeps
-  COUNTING additions/deletions, so badges stay honest on capped files.
+  Pure-Elixir unified-diff parser for /branch-fixes/:id; never crashes on candidate-authored text
+  (unrecognised input parses to `[]`). `parse_unified/1` returns per file
+  `%{path_old, path_new, status: :added | :deleted | :modified | :renamed, additions, deletions,
+  binary?, truncated?, hunks: [%{header, old_start, new_start, lines: [%{type: :add | :del | :ctx
+  | :meta, old_no, new_no, text}]}]}`. Counts cover the WHOLE section even past the #{2000}-line
+  per-file cap, which stops storing lines but keeps counting.
   """
 
-  # Past this many stored lines a file renders collapsed with an honest
-  # "large file truncated" chip; counts keep accumulating past the cap.
   @file_line_cap 2000
 
   def file_line_cap, do: @file_line_cap
@@ -45,8 +20,6 @@ defmodule TournamentUi.Diff do
     |> Enum.reduce({[], nil, nil}, &step/2)
     |> finalize()
   rescue
-    # The diff is untrusted input; a parser bug must degrade to the raw
-    # block, never take the page down.
     _ -> []
   end
 
@@ -61,14 +34,11 @@ defmodule TournamentUi.Diff do
     end
   end
 
-  # ── reducer: {finished_files_rev, current_file, current_hunk} ──────────
-
   defp step("diff --git " <> rest, {files, file, hunk}) do
     {flush(files, file, hunk), new_file(rest), nil}
   end
 
   defp step(line, {files, nil, nil}) do
-    # Prologue junk before the first file header contributes nothing.
     _ = line
     {files, nil, nil}
   end
@@ -129,12 +99,10 @@ defmodule TournamentUi.Diff do
          }}
 
       :error ->
-        # Unparseable @@ line inside a file: treat as opaque meta text.
         {files, file, push_line(hunk, :meta, nil, nil, line)}
     end
   end
 
-  # Body lines only mean something inside a hunk.
   defp step(_line, {files, file, nil}), do: {files, file, nil}
 
   defp step("\\" <> _ = line, {files, file, hunk}),
@@ -164,11 +132,8 @@ defmodule TournamentUi.Diff do
     {files, file, %{hunk | old_no: hunk.old_no + 1, new_no: hunk.new_no + 1}}
   end
 
-  # Anything else mid-hunk (corrupted diff): opaque meta line, never a crash.
   defp step(line, {files, file, hunk}),
     do: {files, file, push_line(hunk, :meta, nil, nil, line)}
-
-  # ── helpers ────────────────────────────────────────────────────────────
 
   defp new_file(header_rest) do
     {path_old, path_new} =
@@ -190,8 +155,6 @@ defmodule TournamentUi.Diff do
     }
   end
 
-  # "@@ -1,4 +1,5 @@ optional section" → {1, 1}. Zero-length sides
-  # ("-0,0") are legal for new/deleted files.
   defp parse_hunk_header(line) do
     case Regex.run(~r/\A@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/, line) do
       [_, old_s, new_s] -> {String.to_integer(old_s), String.to_integer(new_s)}
@@ -205,9 +168,6 @@ defmodule TournamentUi.Diff do
     %{hunk | lines: [%{type: type, old_no: old_no, new_no: new_no, text: text} | hunk.lines]}
   end
 
-  # Fold the open hunk into the file. Applies the per-file line cap:
-  # stored lines stop at @file_line_cap, but the file keeps its honest
-  # additions/deletions totals (counted in step/2 regardless).
   defp close_hunk(file, nil), do: file
 
   defp close_hunk(file, hunk) do

@@ -1,31 +1,23 @@
-"""End-to-end workflow tests against Temporal's time-skipping test server.
-
-These execute the REAL workflow code through a REAL Temporal server (the SDK's
-Java-based test server with a skippable clock): event history, signals, durable
-timers, and retry policies are all exercised for real — only wall-clock waits
-are skipped.
-"""
+"""End-to-end against a real Temporal server: history, signals, durable timers and retry policies run for real; only wall-clock waits are skipped."""
 
 from __future__ import annotations
 
 import uuid
 
+import activities as acts
 import pytest
+from models import ApprovalDecision, ReleaseRequest
 from temporalio import activity
 from temporalio.client import WorkflowFailureError
 from temporalio.exceptions import ActivityError, ApplicationError
 from temporalio.worker import Worker
-
-import activities as acts
-from models import ApprovalDecision, ReleaseRequest
 from worker import ALL_ACTIVITIES
 from workflow import UnityReleaseWorkflow, workflow_id_for
 
 REPO = "decentraland/unity-explorer"
 
 def _req(commit: str, env) -> ReleaseRequest:
-    """24h approval / 30m monitor timers when time-skipping is available;
-    seconds-scale real timers when falling back to a live dev server."""
+    """24h approval / 30m monitor timers under time-skipping; seconds-scale on a live dev server."""
     ts = env.supports_time_skipping
     return ReleaseRequest(
         repo=REPO,
@@ -76,7 +68,6 @@ async def test_happy_path_approved_promotes(env):
     assert result.approval is not None and result.approval.approver == "alice"
 
 async def test_approval_timeout_rolls_back(env):
-    """No signal ever arrives: the 24h durable timer fires (time-skipped)."""
     commit = _commit()
     task_queue = f"tq-{commit}"
     async with Worker(
@@ -124,9 +115,7 @@ async def test_explicit_rejection_rolls_back(env):
     assert result.stages[-1].stage == "rollback"
 
 async def test_activity_failure_retries_then_fails_workflow(env):
-    """generate_workorders fails on every attempt: the LM_RETRY policy
-    (max_attempts=3) retries it, then the workflow surfaces a clean failure
-    (after running the rollback compensation activity)."""
+    """LM_RETRY (max_attempts=3) retries generate_workorders, then the workflow fails cleanly after running rollback."""
     attempts = 0
 
     @activity.defn(name="generate_workorders")

@@ -1,18 +1,8 @@
 """Campaign intake: signal adapters -> dedup gate -> findings.
 
-The pipeline middle from the bugsweep product model §1: collect signals
-from a campaign project's sources, persist them as evidence, dedup against
-open PRs / in-flight work / prior campaign slugs, and mint candidate
-findings in the campaign ledger.
-
-Trust discipline: adapters assign tiers (never callers); TIER3 signal
-bodies are evidence for HUMANS and the judge — the intake never sends them
-to an LM. Dedup evidence (TIER1 lists) is linked to each finding it
-suppresses, so "why was this dropped?" is always answerable.
-
-Slugging: deterministic from the signal's canonical URI (stable across
-re-runs) — re-ingesting the same signals is idempotent: existing slugs are
-skipped, never duplicated.
+Adapters assign tiers; TIER3 bodies never reach an LM. Dedup evidence (TIER1 lists) is
+linked to each finding it suppresses. Slugs derive from the signal's canonical URI, so
+re-ingesting is idempotent (existing slugs skipped).
 """
 from __future__ import annotations
 
@@ -20,14 +10,14 @@ import hashlib
 import re
 import sys
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from bin import campaigns, catalog  # noqa: E402
-from bin.landscape.adapters import get_adapter  # noqa: E402
+from bin import campaigns, catalog
+from bin.landscape.adapters import get_adapter
 
 SIGNAL_KINDS = {
     "sentry-csv": "sentry_csv",
@@ -44,10 +34,8 @@ def _uri_digest(uri: str) -> str:
 
 
 def _slug_for(uri: str, title_hint: str = "") -> str:
-    """Deterministic finding slug from the signal's canonical URI. The
-    8-hex suffix is the identity (URI-derived); the stem is display sugar
-    from the title and may drift between runs — dedup keys on the suffix,
-    never the whole slug."""
+    """8-hex URI-derived suffix is the identity; the title stem may drift, so dedup keys on
+    the suffix."""
     words = re.findall(r"[a-z0-9]+", title_hint.lower())[:5]
     stem = "-".join(words) if words else "signal"
     return f"{stem}-{_uri_digest(uri)}"
@@ -68,16 +56,9 @@ def _keep_token(tok: str) -> bool:
     return len(tok) >= _MIN_PLAIN_TOKEN_LEN or bool(re.search(r"[-_0-9]", tok))
 
 def _identifier_tokens(kind: str, content: str):
-    """Yield structured identifier tokens from ONE dedup list's raw content.
-
-    prior_slugs: each non-empty line IS the identifier (whole slug).
-    open_prs / inflight (TSV): only single-token cells that look like
-    identifiers — pure digits (PR numbers) or branch/slug shapes containing
-    '/', '-' or '_' ('feature/ban-dialog-copy' -> 'ban-dialog-copy').
-    Free-text cells (titles — anything with whitespace, or plain prose
-    words) are NEVER tokenized: title words like 'does'/'timestamp' must
-    not suppress findings.
-    """
+    """Identifier tokens from one dedup list: prior_slugs lines whole; TSV cells only when
+    pure digits or '/', '-', '_' shapes ('feature/ban-dialog-copy' -> 'ban-dialog-copy');
+    free-text cells never (title words must not suppress findings)."""
     for line in (content or "").splitlines():
         line = line.strip()
         if not line:
@@ -96,52 +77,47 @@ def _identifier_tokens(kind: str, content: str):
             ):
                 yield cell.rsplit("/", 1)[-1]
 
-def _dedup_tokens(campaign_name: str, config: dict) -> tuple[dict[str, str], list]:
-    """Collect dedup-list evidence and extract match tokens.
+def _tokens_for(dedup_cfg: dict) -> dict[str, str]:
+    tokens: dict[str, str] = {}
+    for key, kind in _DEDUP_KINDS.items():
+        for tok in _identifier_tokens(kind, str(dedup_cfg.get(key, ""))):
+            if _keep_token(tok):
+                tokens.setdefault(tok, kind)
+    return tokens
 
-    Returns ({token -> which list it came from}, dedup EvidenceRefs).
-    Tokens come ONLY from structured identifier fields (branch names, PR
-    numbers, whole prior-campaign slugs) — never from free-text titles.
-    The EvidenceRefs still freeze the FULL lists for audit.
-    """
-    dedup_cfg = {
-        k: config[k]
-        for k in ("open_prs_tsv", "inflight_tsv", "prior_slugs_text")
-        if config.get(k)
-    }
+def _dedup_tokens(campaign_name: str, config: dict) -> tuple[dict[str, str], list]:
+    """({token: source list}, dedup EvidenceRefs); tokens from structured fields only, the
+    refs freeze the full lists."""
+    dedup_cfg = {k: config[k] for k in _DEDUP_KINDS if config.get(k)}
     if not dedup_cfg:
         return {}, []
     refs = get_adapter("dedup_lists").collect(
         dedup_cfg, why=f"dedup gate for campaign {campaign_name}"
     )
-    tokens: dict[str, str] = {}
-    for key, kind in _DEDUP_KINDS.items():
-        if key not in dedup_cfg:
-            continue
-        for tok in _identifier_tokens(kind, str(dedup_cfg[key])):
-            if _keep_token(tok):
-                tokens.setdefault(tok, kind)
-    return tokens, list(refs)
+    return _tokens_for(dedup_cfg), list(refs)
+
+def _ensure_source(project: str, name: str, **fields: Any) -> dict:
+    try:
+        return catalog.get_source(project, name)
+    except LookupError:
+        catalog.create_source(project=project, name=name, **fields)
+        return catalog.get_source(project, name)
 
 def ingest(
     campaign_name: str,
     *,
     signals: dict[str, dict],
-    dedup: Optional[dict] = None,
-    limits: Optional[dict] = None,
-    max_new: Optional[int] = None,
+    dedup: dict | None = None,
+    limits: dict | None = None,
+    max_new: int | None = None,
 ) -> dict[str, Any]:
     """Run intake for a campaign.
 
-    signals: {source_name: {kind: sentry-csv|slack-csv|github-autoclosed|
-              foundry-stories, config: adapter config dict}}
-    dedup:   optional {open_prs_tsv, inflight_tsv, prior_slugs_text}
-    max_new: candidate budget — stop minting findings once this many were
-             created this run (evidence for the remainder is still frozen,
-             so 'what was dropped?' stays answerable via truncated=true).
-
-    Returns {created: [slugs], deduped: [{slug, reason}], skipped_existing:
-    [slugs], evidence_count, per_source: {name: count}, truncated}.
+    signals: {source_name: {kind: sentry-csv|slack-csv|github-autoclosed|foundry-stories,
+    config}}; dedup: optional {open_prs_tsv, inflight_tsv, prior_slugs_text}; max_new:
+    finding budget (evidence past it is still frozen, truncated=true).
+    Returns {created, deduped: [{slug, reason}], skipped_existing, evidence_count,
+    per_source: {name: count}, truncated}.
     """
     camp = campaigns.get_campaign(campaign_name)
     project_id = camp["project_id"]
@@ -169,17 +145,10 @@ def ingest(
                 f"source {source_name!r}: unknown signal kind {kind!r}; "
                 f"known: {', '.join(sorted(SIGNAL_KINDS))}"
             )
-        try:
-            src = catalog.get_source(project_name, source_name)
-        except LookupError:
-            catalog.create_source(
-                project=project_name,
-                name=source_name,
-                kind=kind,
-                locator=spec.get("config", {}).get("locator", kind),
-                trust_tier=3,
-            )
-            src = catalog.get_source(project_name, source_name)
+        src = _ensure_source(
+            project_name, source_name, kind=kind,
+            locator=spec.get("config", {}).get("locator", kind), trust_tier=3,
+        )
 
         refs = get_adapter(adapter_kind).collect(
             spec.get("config", {}),
@@ -252,13 +221,11 @@ def ingest(
 def ingest_from_spec(
     campaign_name: str,
     *,
-    dedup: Optional[dict] = None,
-    limits: Optional[dict] = None,
+    dedup: dict | None = None,
+    limits: dict | None = None,
 ) -> dict[str, Any]:
-    """Run intake from the campaign's SweepSpec: each ``corpus`` entry maps
-    to one signal source, and ``intake.max_candidates`` becomes the
-    candidate budget. Raises IntakeError when the campaign has no spec or a
-    corpus entry names an adapter this intake doesn't serve."""
+    """Intake from the SweepSpec: each ``corpus`` entry is a source, ``intake.max_candidates``
+    the budget; IntakeError without a spec or for an unserved adapter."""
     spec = campaigns.get_sweep_spec(campaign_name)
     if spec is None:
         raise IntakeError(

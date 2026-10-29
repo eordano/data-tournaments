@@ -15,9 +15,9 @@
     flake-utils.lib.eachDefaultSystem (
       system:
       let
-        pythonOverlay = final: prev: {
+        pythonOverlay = _final: prev: {
           pythonPackagesExtensions = (prev.pythonPackagesExtensions or [ ]) ++ [
-            (pyFinal: pyPrev: {
+            (pyFinal: _pyPrev: {
               magicattr = pyFinal.callPackage ./packages/magicattr.nix { };
               gepa = pyFinal.callPackage ./packages/gepa.nix { };
               dspy = pyFinal.callPackage ./packages/dspy.nix { };
@@ -73,14 +73,84 @@
 
         tournament-ui = pkgs.callPackage ./packages/tournament-ui.nix { };
 
-        devTools = with pkgs; [
-          shellcheck
-          jq
-          sqlite
-          elixir
-          erlang
-          caddy
-        ];
+        releaseClientPython = pkgs.python3.withPackages (ps: [
+          ps.pydantic
+          ps.temporalio
+        ]);
+        releaseClientSource = pkgs.runCommandLocal "data-tournaments-release-client-source" { } ''
+          mkdir -p "$out/bin"
+          cp -R ${./bin}/. "$out/bin/"
+        '';
+        releaseClient = pkgs.writeShellApplication {
+          name = "data-tournaments-release-client";
+          text = ''
+            export PYTHONPATH="${releaseClientSource}''${PYTHONPATH:+:''${PYTHONPATH}}"
+            exec ${releaseClientPython}/bin/python3 -m bin.release_workflow.client "$@"
+          '';
+        };
+        releaseClientChecked =
+          pkgs.runCommandLocal "data-tournaments-release-client-checked"
+            { nativeBuildInputs = [ pkgs.gnugrep ]; }
+            ''
+              set -euo pipefail
+              ${releaseClient}/bin/data-tournaments-release-client --help >help
+              grep -Fq "Start / inspect / approve unity release workflows" help
+              grep -Fq ${pkgs.lib.escapeShellArg (toString releaseClientPython)} \
+                ${releaseClient}/bin/data-tournaments-release-client
+              grep -Fq ${pkgs.lib.escapeShellArg (toString releaseClientSource)} \
+                ${releaseClient}/bin/data-tournaments-release-client
+              test -f ${releaseClientSource}/bin/release_workflow/client.py
+              test -f ${releaseClientSource}/bin/release_workflow/workflow.py
+              mkdir -p "$out/bin"
+              ln -s ${releaseClient}/bin/data-tournaments-release-client \
+                "$out/bin/data-tournaments-release-client"
+            '';
+        campaign-validator-guest-src = pkgs.runCommandLocal "campaign-validator-guest-src" { } ''
+          mkdir -p $out
+          cp ${./bin/campaign_validation_guest.py} $out/campaign_validation_guest.py
+        '';
+
+        campaign-validator-guest = pkgs.writeShellApplication {
+          name = "campaign-validation-guest";
+          runtimeInputs = [ pkgs.python3 ];
+          text = ''
+            exec ${pkgs.python3}/bin/python3 \
+              ${campaign-validator-guest-src}/campaign_validation_guest.py "$@"
+          '';
+        };
+        campaign-validator-runtime = pkgs.buildEnv {
+          name = "campaign-validator-runtime";
+          ignoreCollisions = true;
+          paths = [
+            pythonEnv
+            pkgs.bash
+            pkgs.coreutils
+            (pkgs.writeShellScriptBin "arch" ''
+              exec ${pkgs.coreutils}/bin/uname -m
+            '')
+            pkgs.curl
+            pkgs.git
+            pkgs.gnumake
+            pkgs.nodejs_26
+            pkgs.sqlite
+            pkgs.unzip
+            pkgs.protobuf_21
+          ];
+        };
+
+        devTools =
+          with pkgs;
+          [
+            shellcheck
+            jq
+            sqlite
+            elixir
+            erlang
+            caddy
+            tailwindcss_4
+            esbuild
+          ]
+          ++ lib.optionals stdenv.hostPlatform.isLinux [ inotify-tools ];
       in
       {
         devShells.default = pkgs.mkShell {
@@ -98,6 +168,8 @@
               mix local.hex --force --if-missing >/dev/null 2>&1 || true
               mix local.rebar --force --if-missing >/dev/null 2>&1 || true
             fi
+            export MIX_TAILWIND_PATH="''${MIX_TAILWIND_PATH:-$(command -v tailwindcss)}"
+            export MIX_ESBUILD_PATH="''${MIX_ESBUILD_PATH:-$(command -v esbuild)}"
             echo "data-tournaments dev shell"
             echo "  python: $(which python3)  ($(python3 --version))"
             v=$(python3 -c 'import importlib.metadata as m; print(m.version("langfuse"))' 2>/dev/null || echo "??")
@@ -122,12 +194,19 @@
           program = "${mcp-server}/bin/tournament-mcp-server";
         };
 
+        checks.release-client-contract = releaseClientChecked;
+
         packages = {
+          release-client = releaseClientChecked;
+          js-sdk-toolchain-offline-cache =
+            (pkgs.callPackage ./nix/npm/js-sdk-toolchain/ab46c81/default.nix { }).checkedCache;
           inherit
             pythonEnv
             mcp-server
             run-tournament
             tournament-ui
+            campaign-validator-guest
+            campaign-validator-runtime
             ;
           default = run-tournament;
         };
@@ -135,6 +214,8 @@
         nixosModules.default = import ./nix/module.nix {
           uiPackage = tournament-ui;
           inherit pythonEnv;
+          releaseClient = releaseClientChecked;
+          validationRuntime = campaign-validator-runtime;
           repoRoot = self;
         };
       }

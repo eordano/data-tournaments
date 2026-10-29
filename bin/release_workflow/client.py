@@ -1,16 +1,14 @@
-"""Thin client surface for the release workflow — what Phoenix/CLI call.
+"""Client surface for the release workflow (Phoenix/CLI).
 
-Library API (async):
-    start_release(repo, commit, project="", ...) -> workflow_id
-    get_status(workflow_id) -> {"current_stage": ..., "stage_results": [...]}
-    send_approval(workflow_id, approved, approver, reason="") -> None
+Async API: start_release(repo, commit, project="", ...) -> workflow_id (stable);
+start_release_result(...) -> versioned workflow + first-execution identity;
+get_status(workflow_id) -> {"current_stage", "stage_results"};
+send_approval(workflow_id, approved, approver, reason="").
 
-CLI:
-    python3 -m bin.release_workflow.client start  <repo> <commit> [--project P]
-        [--requested-by WHO] [--approval-timeout S] [--monitor-window S]
-    python3 -m bin.release_workflow.client status  <workflow_id>
-    python3 -m bin.release_workflow.client approve <workflow_id> --approver WHO [--reason R]
-    python3 -m bin.release_workflow.client reject  <workflow_id> --approver WHO [--reason R]
+CLI (``python3 -m bin.release_workflow.client``):
+    start <repo> <commit> [--project P] [--requested-by WHO] [--approval-timeout S] [--monitor-window S]
+    status <workflow_id>
+    approve|reject <workflow_id> --approver WHO [--reason R]
 
 Env: TEMPORAL_TARGET (default localhost:7233).
 """
@@ -24,28 +22,125 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 from temporalio.client import Client
+from temporalio.common import WorkflowIDReusePolicy
+from temporalio.exceptions import WorkflowAlreadyStartedError
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from bin.release_workflow.models import (  # noqa: E402
+from bin.release_workflow.models import (
+    DEFAULT_APPROVAL_TIMEOUT_SECONDS,
+    DEFAULT_MONITOR_WINDOW_SECONDS,
+    DEFAULT_RELEASE_TASK_QUEUE,
+    PRODUCTION_MODE,
+    RELEASE_START_RESULT_PREFIX,
+    RELEASE_START_RESULT_VERSION,
+    SIMULATION_MODE,
     ApprovalDecision,
     ReleaseRequest,
+    ReleaseStartResult,
     workflow_id_for,
 )
-from bin.release_workflow.worker import TASK_QUEUE  # noqa: E402
-from bin.release_workflow.workflow import UnityReleaseWorkflow  # noqa: E402
+from bin.release_workflow.workflow import UnityReleaseWorkflow
 
 DEFAULT_TARGET = "localhost:7233"
+TASK_QUEUE = os.environ.get("RELEASE_TASK_QUEUE", DEFAULT_RELEASE_TASK_QUEUE)
 
-async def _client(target: Optional[str] = None) -> Client:
+async def _client(target: str | None = None) -> Client:
     return await Client.connect(
         target or os.environ.get("TEMPORAL_TARGET", DEFAULT_TARGET)
     )
+
+
+def _execution_id(value: Any, *, label: str) -> str:
+    """Return one bounded exact Temporal identity or fail closed."""
+    if not isinstance(value, str) or value != value.strip():
+        raise RuntimeError(f"Temporal {label} is missing or malformed")
+    if not value or len(value) > 1024 or "\x00" in value:
+        raise RuntimeError(f"Temporal {label} is missing or malformed")
+    return value
+
+
+def _result(
+    *, outcome: str, workflow_id: Any, temporal_run_id: Any, expected_id: str
+) -> ReleaseStartResult:
+    actual_id = _execution_id(workflow_id, label="workflow id")
+    if actual_id != expected_id:
+        raise RuntimeError(
+            f"Temporal returned workflow id {actual_id!r}, expected {expected_id!r}"
+        )
+    return ReleaseStartResult(
+        version=RELEASE_START_RESULT_VERSION,
+        outcome=outcome,
+        workflow_id=actual_id,
+        temporal_run_id=_execution_id(temporal_run_id, label="first execution run id"),
+    )
+
+
+async def start_release_result(
+    repo: str,
+    commit: str,
+    project: str = "",
+    *,
+    domain: str = "",
+    requested_by: str = "client",
+    approval_timeout_seconds: float = DEFAULT_APPROVAL_TIMEOUT_SECONDS,
+    monitor_window_seconds: float = DEFAULT_MONITOR_WINDOW_SECONDS,
+    release_mode: str = PRODUCTION_MODE,
+    task_queue: str = TASK_QUEUE,
+    idempotent: bool = False,
+    launch_generation: str | None = None,
+    client: Client | None = None,
+) -> ReleaseStartResult:
+    """Start and return the exact workflow/first-execution identity.
+
+    Idempotent recovery accepts only the run id carried by Temporal's exact
+    ``WorkflowAlreadyStartedError`` for this workflow id.
+    """
+    client = client or await _client()
+    wf_id = workflow_id_for(repo, commit, launch_generation)
+    try:
+        handle = await client.start_workflow(
+            UnityReleaseWorkflow.run,
+            ReleaseRequest(
+                repo_key=repo,
+                commit_sha=commit,
+                project=project,
+                domain=domain,
+                requested_by=requested_by,
+                approval_timeout_seconds=approval_timeout_seconds,
+                monitor_window_seconds=monitor_window_seconds,
+                release_mode=release_mode,
+            ),
+            id=wf_id,
+            task_queue=task_queue,
+            id_reuse_policy=WorkflowIDReusePolicy.REJECT_DUPLICATE,
+        )
+    except WorkflowAlreadyStartedError as exc:
+        if not idempotent:
+            raise
+        exception_workflow_id = getattr(exc, "workflow_id", None)
+        if exception_workflow_id is None:
+            raise RuntimeError(
+                "Temporal duplicate-start error omitted the workflow id"
+            ) from exc
+        return _result(
+            outcome="already-started",
+            workflow_id=exception_workflow_id,
+            temporal_run_id=getattr(exc, "run_id", None),
+            expected_id=wf_id,
+        )
+    return _result(
+        outcome="started",
+        workflow_id=getattr(handle, "id", None),
+        temporal_run_id=getattr(handle, "first_execution_run_id", None),
+        expected_id=wf_id,
+    )
+
 
 async def start_release(
     repo: str,
@@ -54,46 +149,35 @@ async def start_release(
     *,
     domain: str = "",
     requested_by: str = "client",
-    approval_timeout_seconds: float = 24 * 3600,
-    monitor_window_seconds: float = 30 * 60,
+    approval_timeout_seconds: float = DEFAULT_APPROVAL_TIMEOUT_SECONDS,
+    monitor_window_seconds: float = DEFAULT_MONITOR_WINDOW_SECONDS,
+    release_mode: str = PRODUCTION_MODE,
     task_queue: str = TASK_QUEUE,
-    client: Optional[Client] = None,
+    idempotent: bool = False,
+    launch_generation: str | None = None,
+    client: Client | None = None,
 ) -> str:
-    """Start a release; returns the workflow_id (release:<repo>:<commit>).
-
-    Starting the same (repo, commit) while one is already running raises
-    temporalio.client.WorkflowAlreadyStartedError — desired idempotence.
-
-    ``domain`` names a generation domain: when set, the workflow's
-    generate_workorders activity runs the REAL pipeline instead of the
-    labeled stub (wave-9 L3).
-    """
-    client = client or await _client()
-    wf_id = workflow_id_for(repo, commit)
-    await client.start_workflow(
-        UnityReleaseWorkflow.run,
-        ReleaseRequest(
-            repo=repo,
-            commit=commit,
-            project=project,
-            domain=domain,
-            requested_by=requested_by,
-            approval_timeout_seconds=approval_timeout_seconds,
-            monitor_window_seconds=monitor_window_seconds,
-        ),
-        id=wf_id,
+    """Return the deterministic workflow id (the stable public API)."""
+    result = await start_release_result(
+        repo,
+        commit,
+        project,
+        domain=domain,
+        requested_by=requested_by,
+        approval_timeout_seconds=approval_timeout_seconds,
+        monitor_window_seconds=monitor_window_seconds,
+        release_mode=release_mode,
         task_queue=task_queue,
+        idempotent=idempotent,
+        launch_generation=launch_generation,
+        client=client,
     )
-    return wf_id
+    return result.workflow_id
 
 async def get_status(
-    workflow_id: str, *, client: Optional[Client] = None
+    workflow_id: str, *, client: Client | None = None
 ) -> dict[str, Any]:
-    """Query the LIVE workflow: current_stage + stage_results.
-
-    (The workflow_run projection is the read model for listing/history;
-    this queries the running execution directly.)
-    """
+    """Query the LIVE execution (workflow_run is the read model for listing/history)."""
     client = client or await _client()
     handle = client.get_workflow_handle_for(UnityReleaseWorkflow.run, workflow_id)
     current = await handle.query(UnityReleaseWorkflow.current_stage)
@@ -110,9 +194,9 @@ async def send_approval(
     approver: str,
     reason: str = "",
     *,
-    client: Optional[Client] = None,
+    client: Client | None = None,
 ) -> None:
-    """Send the human-approval Signal (first decision wins in the workflow)."""
+    """Human-approval Signal; first decision wins."""
     client = client or await _client()
     handle = client.get_workflow_handle_for(UnityReleaseWorkflow.run, workflow_id)
     await handle.signal(
@@ -138,8 +222,22 @@ def _build_parser() -> argparse.ArgumentParser:
         "pipeline instead of the labeled stub",
     )
     sp.add_argument("--requested-by", default="cli")
-    sp.add_argument("--approval-timeout", type=float, default=24 * 3600)
-    sp.add_argument("--monitor-window", type=float, default=30 * 60)
+    sp.add_argument("--approval-timeout", type=float, default=DEFAULT_APPROVAL_TIMEOUT_SECONDS)
+    sp.add_argument(
+        "--idempotent",
+        action="store_true",
+        help="treat the deterministic workflow id already existing as success",
+    )
+    sp.add_argument(
+        "--launch-generation",
+        help="durable 32-hex ship generation (gateway-owned; retries reuse it)",
+    )
+    sp.add_argument("--monitor-window", type=float, default=DEFAULT_MONITOR_WINDOW_SECONDS)
+    sp.add_argument(
+        "--simulate", action="store_true",
+        help="run explicit simulation; it can never project shipped",
+    )
+    sp.add_argument("--task-queue", default=TASK_QUEUE)
 
     st = sub.add_parser("status", help="query current_stage + stage_results")
     st.add_argument("workflow_id")
@@ -155,16 +253,23 @@ def _build_parser() -> argparse.ArgumentParser:
 
 async def _amain(args: argparse.Namespace) -> None:
     if args.cmd == "start":
-        wf_id = await start_release(
+        result = await start_release_result(
             args.repo,
             args.commit,
             args.project,
             domain=args.domain,
             requested_by=args.requested_by,
             approval_timeout_seconds=args.approval_timeout,
+            idempotent=args.idempotent,
+            launch_generation=args.launch_generation,
             monitor_window_seconds=args.monitor_window,
+            release_mode=SIMULATION_MODE if args.simulate else PRODUCTION_MODE,
+            task_queue=args.task_queue,
         )
-        print(f"started {wf_id}")
+        print(
+            RELEASE_START_RESULT_PREFIX
+            + json.dumps(dataclasses.asdict(result), sort_keys=True, separators=(",", ":"))
+        )
     elif args.cmd == "status":
         print(json.dumps(await get_status(args.workflow_id), indent=2))
     else:

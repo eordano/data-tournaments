@@ -1,20 +1,13 @@
-"""Typed payloads shared between workflow, activities, worker, and starter.
-
-Plain dataclasses: temporalio's default data converter serializes them as JSON
-with full type restoration on the workflow/activity side. When we integrate
-PydanticAI/pydantic models for WorkOrders, switch the client/worker to
-`temporalio.contrib.pydantic.pydantic_data_converter` and these become
-pydantic.BaseModel subclasses with no other changes.
-"""
+"""Typed payloads shared by workflow, activities, worker and starter. Plain dataclasses (the default converter restores types); for pydantic WorkOrders switch to `temporalio.contrib.pydantic.pydantic_data_converter` and subclass BaseModel."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Optional
+
 
 @dataclass
 class ReleaseRequest:
-    """Input to UnityReleaseWorkflow. workflow_id = release:<repo>:<commit>."""
+    """workflow_id = release:<repo>:<commit>."""
 
     repo: str
     commit: str
@@ -24,7 +17,7 @@ class ReleaseRequest:
 
 @dataclass
 class StageResult:
-    """One completed stage, accumulated on the workflow for audit/query."""
+    """One completed stage, accumulated for audit/query."""
 
     stage: str
     status: str
@@ -32,8 +25,6 @@ class StageResult:
 
 @dataclass
 class ReleaseContext:
-    """Output of assemble_context."""
-
     repo: str
     commit: str
     changelog: list[str] = field(default_factory=list)
@@ -41,22 +32,18 @@ class ReleaseContext:
 
 @dataclass
 class WorkOrderBatch:
-    """Output of generate_workorders."""
-
     work_order_ids: list[str] = field(default_factory=list)
     summary: str = ""
 
 @dataclass
 class JudgeVerdict:
-    """Output of judging_gate."""
-
     passed: bool
     score: float
     rationale: str = ""
 
 @dataclass
 class ApprovalDecision:
-    """Payload of the human-approval Signal (sent from Phoenix/CLI)."""
+    """Payload of the human-approval Signal (Phoenix/CLI)."""
 
     approved: bool
     approver: str
@@ -64,25 +51,19 @@ class ApprovalDecision:
 
 @dataclass
 class BuildInfo:
-    """Output of build."""
-
     artifact_url: str
     build_id: str
 
 @dataclass
 class CanaryReport:
-    """Output of canary deploy."""
-
     canary_url: str
     healthy: bool
 
 @dataclass
 class ReleaseResult:
-    """Terminal workflow result."""
-
     status: str
     reason: str
     repo: str
     commit: str
     stages: list[StageResult] = field(default_factory=list)
-    approval: Optional[ApprovalDecision] = None
+    approval: ApprovalDecision | None = None

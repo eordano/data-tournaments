@@ -1,7 +1,6 @@
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Optional
 
 import dspy
 
@@ -67,7 +66,7 @@ class ExploreWorkOrderSig(dspy.Signature):
     )
 
 
-def _safe(root: Path, rel: str) -> Optional[Path]:
+def _safe(root: Path, rel: str) -> Path | None:
     try:
         p = (root / rel.lstrip("/")).resolve()
     except OSError:
@@ -195,7 +194,7 @@ def inventory(paths, root: Path, limit: int = 300) -> str:
 
 def explore(*, instructions: str, root: str, globs: list[str], goal: str,
             target_cards: int, files: str = "", artifact: str = "card",
-            max_iters: Optional[int] = None) -> tuple[list[tuple[object, str]], int]:
+            max_iters: int | None = None) -> tuple[list[tuple[object, str]], int]:
     if max_iters is None:
         max_iters = min(40, 10 + 2 * max(1, target_cards))
     explorer = CorpusExplorer(

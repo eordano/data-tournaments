@@ -1,27 +1,14 @@
-"""DSPy program for the pair-wheel judge.
-
-Replaces the hand-rolled httpx + tool-calling code path. Same input contract
-(a card-shaped trace_payload), same output contract (verdict, confidence,
-rationale).
-
-The verdict enum is the DEFAULT PAIR RUBRIC'S, read from bin/judgement.py
-rather than restated here: a machine judge offering a vocabulary the rubric
-does not carry writes rows the swiss engine cannot score.
-"""
+"""DSPy pair-wheel judge; same contract as the httpx path (card-shaped trace_payload ->
+verdict, confidence, rationale). The verdict enum is read from bin/judgement.py's
+default pair rubric so the swiss engine can score every row."""
 from __future__ import annotations
-from typing import Optional
 
 import dspy
 
 from bin import judgement as _judgement
 from bin import prompts as _prompts
 
-
 _PAIR_RUBRIC = _judgement.PAIR_WHEEL_TEMPLATE_DEFINITION
-
-
-def _verdict_desc() -> str:
-    return "Exactly one of: " + ", ".join(_PAIR_RUBRIC["verdict_enum"]) + "."
 
 
 class JudgeCardSig(dspy.Signature):
@@ -43,7 +30,9 @@ class JudgeCardSig(dspy.Signature):
 
     rationale = dspy.OutputField(desc="1–3 sentences. Reason about specificity, novelty, actionability, and impact.")
     confidence = dspy.OutputField(desc="One of: low, mid, high.")
-    verdict = dspy.OutputField(desc=_verdict_desc())
+    verdict = dspy.OutputField(
+        desc="Exactly one of: " + ", ".join(_PAIR_RUBRIC["verdict_enum"]) + "."
+    )
 
 
 VERDICT_ENUM = set(_PAIR_RUBRIC["verdict_enum"])
@@ -51,16 +40,12 @@ CONFIDENCE_ENUM = set(_PAIR_RUBRIC["confidence_enum"])
 
 
 class MatchJudge(dspy.Module):
-    """Judge wrapping a `dspy.ChainOfThought` whose system prompt comes from
-    Langfuse Prompts.
-
-    Construction reads `judge-instructions:<label>` (default `production`)
-    and bakes it into the signature's instructions.
-    """
+    """ChainOfThought whose instructions come from Langfuse prompt
+    `judge-instructions:<label>` (default `production`)."""
 
     def __init__(self, prompt_name: str = "judge-instructions",
                  prompt_label: str = "production",
-                 instructions: Optional[str] = None):
+                 instructions: str | None = None):
         super().__init__()
         self.signature = JudgeCardSig.with_instructions(
             instructions

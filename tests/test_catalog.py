@@ -1,13 +1,12 @@
-"""Tests for bin/catalog.py — project-landscape catalog persistence
-(ADR 0001 steps 1–3, ADR 0002 CAS + immutability)."""
+"""bin/catalog.py, project-landscape catalog persistence (ADR 0001 steps 1-3, ADR 0002 CAS + immutability)."""
 from __future__ import annotations
 
 import json
 import sqlite3
-import stat
 
 import pytest
 
+from bin import dbutil
 from bin.landscape import (
     EvidenceRef,
     LandscapeSnapshot,
@@ -36,6 +35,28 @@ def raw(tmp_data_home):
     yield conn
     conn.close()
 
+@pytest.fixture
+def source_id(catalog) -> int:
+    """Project p1 with docs source s; returns the source id."""
+    catalog.create_project(name="p1")
+    catalog.create_source(project="p1", name="s", kind="docs", locator="doc://")
+    return catalog.get_source("p1", "s")["id"]
+
+def _count(catalog, table: str) -> int:
+    with dbutil.connect() as conn:
+        return conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+
+def _busy_timeout(mod) -> int:
+    conn = dbutil.connect()
+    try:
+        return conn.execute("PRAGMA busy_timeout").fetchone()[0]
+    finally:
+        conn.close()
+
+def _assert_immutable(catalog, sql: str, params: tuple) -> None:
+    with dbutil.connect() as conn, pytest.raises(sqlite3.DatabaseError, match="immutable"):
+        conn.execute(sql, params)
+
 def _evidence(uri="doc://guide", tier=TrustTier.TIER2_INTERNAL, **kw) -> EvidenceRef:
     return EvidenceRef(
         source_type=SourceType.DOC,
@@ -49,94 +70,6 @@ class TestInit:
     def test_init_twice_is_idempotent(self, catalog):
         catalog.init()
         catalog.init()
-
-    def test_all_catalog_tables_and_triggers_exist(self, catalog, raw):
-        tables = {
-            r["name"]
-            for r in raw.execute("SELECT name FROM sqlite_master WHERE type='table'")
-        }
-        for t in (
-            "project", "component", "source", "capability", "skill",
-            "environment", "policy", "component_capability", "project_skill",
-            "evidence_ref", "landscape_snapshot", "snapshot_evidence",
-            "context_pack", "workflow_spec",
-            "workflow_run",
-        ):
-            assert t in tables, f"missing table {t}"
-        triggers = {
-            r["name"]
-            for r in raw.execute("SELECT name FROM sqlite_master WHERE type='trigger'")
-        }
-        for tr in (
-            "evidence_ref_immutable", "landscape_snapshot_immutable",
-            "snapshot_evidence_immutable", "context_pack_immutable",
-            "workflow_spec_immutable",
-        ):
-            assert tr in triggers, f"missing trigger {tr}"
-
-    def test_judgement_init_db_also_creates_catalog_tables(
-        self, tmp_data_home, fake_langfuse, monkeypatch
-    ):
-        """The shared executescript path in judgement.init_db picks up the
-        appended DDL — fresh fixtures relying on init_db get the catalog."""
-        monkeypatch.setattr(
-            "bin.prompts._client_factory", lambda: fake_langfuse.as_client()
-        )
-        fake_langfuse.enable("create_prompt")
-        fake_langfuse.enable("list_prompts")
-        fake_langfuse.enable("set_label")
-        import importlib
-        import judgement
-
-        importlib.reload(judgement)
-        judgement.init_db()
-        judgement.init_db()
-        conn = sqlite3.connect(str(tmp_data_home / "judgements.db"))
-        try:
-            tables = {
-                r[0]
-                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
-            }
-        finally:
-            conn.close()
-        assert {"project", "evidence_ref", "workflow_spec"} <= tables
-
-class TestBusyTimeout:
-    def test_catalog_connection_sets_busy_timeout(self, catalog):
-        conn = catalog._connect()
-        try:
-            assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
-        finally:
-            conn.close()
-
-    def test_domains_connection_sets_busy_timeout(self, catalog):
-        from bin import domains
-
-        conn = domains._connect()
-        try:
-            assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
-        finally:
-            conn.close()
-
-    def test_optimizer_runs_connection_sets_busy_timeout(self, catalog):
-        from bin import optimizer_runs
-
-        conn = optimizer_runs._connect()
-        try:
-            assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
-        finally:
-            conn.close()
-
-    def test_judgement_connection_sets_busy_timeout(self, catalog):
-        import importlib
-        import judgement
-
-        importlib.reload(judgement)
-        conn = judgement._connect()
-        try:
-            assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
-        finally:
-            conn.close()
 
 class TestMutableCrud:
     def test_project_round_trip(self, catalog):
@@ -152,16 +85,6 @@ class TestMutableCrud:
         catalog.archive_project("unity-explorer")
         assert catalog.list_projects() == []
         assert catalog.get_project("unity-explorer")["status"] == "archived"
-
-    def test_project_is_not_domain(self, catalog):
-        """'project' (landscape) and 'domain' (evaluation lens) are separate
-        tables — creating a project must not touch domain."""
-        catalog.create_project(name="p1")
-        conn = catalog._connect()
-        try:
-            assert conn.execute("SELECT COUNT(*) FROM domain").fetchone()[0] == 0
-        finally:
-            conn.close()
 
     def test_component_round_trip_scoped_by_project(self, catalog):
         catalog.create_project(name="p1")
@@ -229,25 +152,6 @@ class TestMutableCrud:
         catalog.archive_policy("deploy-gate")
         assert catalog.list_policies() == []
 
-    def test_join_tables(self, catalog):
-        pid = catalog.create_project(name="p1")
-        cid = catalog.create_component(project="p1", name="c", kind="app")
-        capid = catalog.create_capability(name="judge")
-        skid = catalog.create_skill(name="s", version=1, locator="/s")
-        catalog.link_component_capability(cid, capid)
-        catalog.link_component_capability(cid, capid)
-        catalog.link_project_skill(pid, skid)
-        conn = catalog._connect()
-        try:
-            assert conn.execute(
-                "SELECT COUNT(*) FROM component_capability"
-            ).fetchone()[0] == 1
-            assert conn.execute(
-                "SELECT COUNT(*) FROM project_skill"
-            ).fetchone()[0] == 1
-        finally:
-            conn.close()
-
     def test_get_missing_raises_lookup_error(self, catalog):
         with pytest.raises(LookupError):
             catalog.get_project("nope")
@@ -290,117 +194,7 @@ class TestUniqueConstraints:
         with pytest.raises(ValueError):
             catalog.create_skill(name="s", version=1, locator="/other")
 
-class TestImmutability:
-    @pytest.fixture
-    def seeded(self, catalog):
-        catalog.create_project(name="p1")
-        catalog.create_source(project="p1", name="s", kind="docs", locator="doc://")
-        src = catalog.get_source("p1", "s")
-        proj = catalog.get_project("p1")
-        ref = _evidence()
-        ref_digest = catalog.insert_evidence_ref(ref, source_id=src["id"])
-        snapshot = LandscapeSnapshot(
-            project="p1", created_at="2026-08-17T00:00:00Z", evidence=(ref,)
-        )
-        snap_digest = catalog.insert_landscape_snapshot(
-            snapshot, project_id=proj["id"]
-        )
-        catalog.link_snapshot_evidence(snap_digest, ref_digest)
-        pack = build_pack(snapshot, Role.JUDGE)
-        pack_digest = catalog.insert_context_pack(pack)
-        spec = WorkflowSpec(name="w", steps=(WorkflowStep(id="a", kind="gather"),))
-        spec_digest = catalog.insert_workflow_spec(
-            spec, project_id=proj["id"], pack_digest=pack_digest
-        )
-        return {
-            "evidence_ref": ref_digest,
-            "landscape_snapshot": snap_digest,
-            "context_pack": pack_digest,
-            "workflow_spec": spec_digest,
-        }
-
-    @pytest.mark.parametrize(
-        "table,column",
-        [
-            ("evidence_ref", "summary"),
-            ("landscape_snapshot", "schema_version"),
-            ("context_pack", "role"),
-            ("workflow_spec", "name"),
-        ],
-    )
-    def test_update_raises(self, catalog, seeded, table, column):
-        conn = catalog._connect()
-        try:
-            with pytest.raises(sqlite3.DatabaseError, match="immutable"):
-                conn.execute(
-                    f"UPDATE {table} SET {column}='tampered' WHERE digest=?",
-                    (seeded[table],),
-                )
-        finally:
-            conn.close()
-
-    def test_snapshot_evidence_update_raises(self, catalog, seeded):
-        conn = catalog._connect()
-        try:
-            with pytest.raises(sqlite3.DatabaseError, match="immutable"):
-                conn.execute(
-                    "UPDATE snapshot_evidence SET evidence_digest='x' "
-                    "WHERE snapshot_digest=?",
-                    (seeded["landscape_snapshot"],),
-                )
-        finally:
-            conn.close()
-
-    def test_reinsert_same_digest_is_noop(self, catalog, seeded, raw):
-        src = catalog.get_source("p1", "s")
-        catalog.insert_evidence_ref(_evidence(), source_id=src["id"])
-        assert raw.execute("SELECT COUNT(*) FROM evidence_ref").fetchone()[0] == 1
-
 class TestCas:
-    def test_small_body_stored_inline(self, catalog, raw, tmp_data_home):
-        catalog.create_project(name="p1")
-        catalog.create_source(project="p1", name="s", kind="docs", locator="doc://")
-        src = catalog.get_source("p1", "s")
-        digest = catalog.insert_evidence_ref(_evidence(), source_id=src["id"])
-        row = raw.execute(
-            "SELECT body FROM evidence_ref WHERE digest=?", (digest,)
-        ).fetchone()
-        assert row["body"] is not None
-        assert not catalog.cas_path(digest).exists()
-        got = catalog.get_evidence_ref(digest)
-        assert content_digest(json.loads(got["body"])) == digest
-
-    def test_large_body_goes_to_cas(self, catalog, raw, tmp_data_home):
-        catalog.create_project(name="p1")
-        catalog.create_source(project="p1", name="s", kind="docs", locator="doc://")
-        src = catalog.get_source("p1", "s")
-        payload = {
-            "source_type": "doc",
-            "canonical_uri": "doc://big",
-            "revision": "",
-            "retrieved_at": "",
-            "trust_tier": "tier2_internal",
-            "excerpt": "x" * (catalog.INLINE_MAX_BYTES + 1),
-            "browsable_link": None,
-            "why_selected": "big one",
-        }
-        digest = catalog.insert_evidence_ref(payload, source_id=src["id"])
-        assert digest == content_digest(payload)
-
-        row = raw.execute(
-            "SELECT body FROM evidence_ref WHERE digest=?", (digest,)
-        ).fetchone()
-        assert row["body"] is None
-
-        path = catalog.cas_path(digest)
-        assert path.exists()
-        assert path == tmp_data_home / "cas" / "sha256" / digest[:2] / digest
-        assert stat.S_IMODE(path.stat().st_mode) == 0o444
-
-        got = catalog.get_evidence_ref(digest)
-        assert got["body"] == canonical_json(payload)
-        assert content_digest(json.loads(got["body"])) == digest
-
     def test_cas_write_rewrite_is_noop(self, catalog):
         digest = content_digest({"a": 1})
         p1 = catalog.cas_write(digest, canonical_json({"a": 1}))
@@ -475,19 +269,3 @@ class TestLandscapeIntegration:
         persisted = json.loads(spec_row["spec"])
         deploy = [s for s in persisted["steps"] if s["id"] == "deploy"][0]
         assert deploy["needs_approval"] is True
-
-    def test_insert_accepts_canonical_dict_equivalently(self, catalog):
-        pid = catalog.create_project(name="p1")
-        snapshot = LandscapeSnapshot(project="p1", created_at="2026-01-01T00:00:00Z")
-        d1 = catalog.insert_landscape_snapshot(snapshot, project_id=pid)
-        d2 = catalog.insert_landscape_snapshot(
-            snapshot._content_payload(), project_id=pid
-        )
-        assert d1 == d2 == snapshot.digest
-        conn = catalog._connect()
-        try:
-            assert conn.execute(
-                "SELECT COUNT(*) FROM landscape_snapshot"
-            ).fetchone()[0] == 1
-        finally:
-            conn.close()

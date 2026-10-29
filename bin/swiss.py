@@ -1,43 +1,27 @@
 """Swiss pairing engine for the priority tournament.
 
-Football points: a win is 3, a draw is 1, a loss is 0. Round one is a seeded
-shuffle with no standing input; every later round sorts the active pool by
-matches played ascending, then points descending, and pairs neighbours. A
-pairing that would repeat a pair key is skipped for the next candidate down,
-so two items meet at most once under one rubric version. Rounds run to
-``ceil(log2 N)`` and standings are well defined after every one of them, so
-stopping early costs resolution rather than validity. That makes the round
-count a dial: :func:`rounds_cap` takes a campaign's override, :func:`is_settled`
-says when a pool has played it out, and :func:`has_pairable_pair` separates
-"finished" from "every legal comparison is already made".
+Points: win 3, draw 1, loss 0. Round one is a seeded shuffle; later rounds
+sort the active pool by matches played ascending, then points descending, and
+pair neighbours, skipping a repeated pair key. Rounds run to ``ceil(log2 N)``;
+standings are well defined after every round, so :func:`rounds_cap` is a dial
+(stopping early costs resolution, not validity), :func:`is_settled` says when
+a pool has played it out, and :func:`has_pairable_pair` separates "finished"
+from "every legal comparison is already made".
 
-A pair key is sha256 over the two item contents (order-normalised) plus the
-rubric id and rubric version. A rubric revision therefore produces different
-keys: matches judged under the superseded version degrade to stale -- still
-returned by :func:`history` as prior context, contributing no points, and no
-longer blocking a rematch under the new version.
+A pair key is sha256 over the two contents (order-normalised) + rubric id +
+rubric version, so a rubric revision stales earlier matches: still in
+:func:`history`, worth no points, no longer blocking a rematch.
 
-Discards are verdicts, not losses, and they are PER SIDE. ``discard-a`` ejects
-A from the pool for good and ``discard-b`` ejects B; neither one touches the
-item beside it. An item leaves on its own merits, never as collateral from a
-malformed card it happened to be drawn against. A discarded item is absent
-from standings entirely: it does not score zero, because zero is the honest
-position of an item that lost every match it played.
+Discards are verdicts, not losses, and PER SIDE: ``discard-a``/``discard-b``
+eject that item only. A discarded item is absent from standings (zero is the
+position of an item that lost every match).
 
-Three things a round can do establish nothing: a bye, the survivor of a
-discard, and a ``skip`` (the judge could not call it). All three go through
-ONE path, :func:`no_result`: no Result is appended, so the item's played count
-does not move and :func:`pairing_order` seats it before every item that has
-played. A verdict that counted as played while scoring nothing is exactly what
-turns an unscored rubric into a confident wrong ordering instead of an empty
-one, so skip awards no rank at all.
+A bye, the survivor of a discard, and a ``skip`` all go through
+:func:`no_result`: no Result, played count unchanged, so :func:`pairing_order`
+seats the item before every item that has played. Only a bye is fair-shared.
 
-Only a bye is fair-shared: an item that has already had one is not given
-another while an item without one remains.
-
-The engine is storage-agnostic: a :class:`Pool` is an in-memory value that
-callers rebuild from whatever they persist. :func:`cancel_pending` is the one
-exception, because a discard has to reach the judge queue immediately.
+Storage-agnostic: :class:`Pool` is an in-memory value; :func:`cancel_pending`
+is the one DB touch, because a discard must reach the judge queue immediately.
 """
 from __future__ import annotations
 
@@ -46,8 +30,8 @@ import json
 import math
 import random
 import sqlite3
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
-from typing import Iterable, Optional, Sequence
 
 WIN_POINTS = 3
 DRAW_POINTS = 1
@@ -149,15 +133,12 @@ NO_RESULT_CAUSES = frozenset({
     NO_RESULT_CAUSE_SKIP,
 })
 
-NO_RESULT_OUTCOMES = frozenset({
-    OUTCOME_DISCARD_A, OUTCOME_DISCARD_B, OUTCOME_SKIP,
-})
-
 NO_RESULT_CAUSE_FOR_OUTCOME: dict[str, str] = {
     OUTCOME_DISCARD_A: NO_RESULT_CAUSE_DISCARD_SURVIVOR,
     OUTCOME_DISCARD_B: NO_RESULT_CAUSE_DISCARD_SURVIVOR,
     OUTCOME_SKIP: NO_RESULT_CAUSE_SKIP,
 }
+NO_RESULT_OUTCOMES = frozenset(NO_RESULT_CAUSE_FOR_OUTCOME)
 
 A_SKIP_MUST_NOT_AWARD_A_RANK_SO_IT_TAKES_THE_SAME_PATH_A_BYE_TAKES = (
     "skip is judge-facing -- a rater who genuinely cannot call a pairing says "
@@ -173,21 +154,16 @@ _UNSET = object()
 
 
 def known_verdicts() -> frozenset[str]:
-    """Every verdict this engine scores.
-
-    A SUPERSET of every rubric bin/judgement.py registers, never a subset:
-    a rubric verdict the engine does not know resolves to OUTCOME_SKIP and
-    scores nothing while still counting as played.
+    """A SUPERSET of every rubric bin/judgement.py registers; an unknown rubric
+    verdict resolves to OUTCOME_SKIP.
     """
     return frozenset(VERDICT_OUTCOMES)
 
 
 def outcome_for_verdict(verdict: str, default=_UNSET) -> str:
-    """Map a rubric verdict onto an engine outcome.
-
-    Raises ValueError on a verdict from some other vocabulary unless the
-    caller supplies a default -- a loader replaying a foreign rubric's rows
-    wants them inert, not fatal.
+    """Engine outcome for a rubric verdict; ValueError on a foreign verdict
+    unless ``default`` is given (a loader replaying foreign rows wants them
+    inert).
     """
     try:
         return VERDICT_OUTCOMES[verdict]
@@ -207,7 +183,7 @@ class Item:
 
     id: str
     content: str
-    payload: Optional[dict] = None
+    payload: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -240,14 +216,15 @@ class Result:
 
 @dataclass(frozen=True)
 class Discard:
-    """One item's exit from the pool: which item, which side of the pairing
-    named it, the verdict that named it, and whom it was drawn against."""
+    """One item's exit: which item, which side named it, the verdict, and the
+    opponent.
+    """
 
     item_id: str
     verdict: str
     round: int
     side: str
-    opponent: Optional[str] = None
+    opponent: str | None = None
 
 
 @dataclass(frozen=True)
@@ -270,7 +247,7 @@ class NoResult:
     round: int
     item_id: str
     cause: str
-    pair_key: Optional[str] = None
+    pair_key: str | None = None
 
 
 @dataclass(frozen=True)
@@ -312,16 +289,10 @@ ASKED_IS_NOT_PLAYED_SO_A_SKIPPED_PAIR_IS_REMEMBERED_WITHOUT_BEING_SCORED = (
 
 
 def no_result(pool: Pool, *, round: int, item_id: str, cause: str,
-              pair_key: Optional[str] = None) -> NoResult:
-    """Record that a round established NOTHING about one item.
-
-    The ONE path for a bye, the survivor of a discard, and a skip. Appends no
-    :class:`Result`, so the item's played count does not move and
-    :func:`pairing_order` seats it before every item that has played.
-
-    ``pair_key`` is set when the item was actually shown to a judge alongside
-    another item -- a skip -- so the no-rematch rule can remember the question
-    without recording an answer.
+              pair_key: str | None = None) -> NoResult:
+    """The ONE path for a bye, a discard survivor, and a skip: no
+    :class:`Result`, played count unchanged. ``pair_key`` is set for a skip
+    so the no-rematch rule remembers the question.
     """
     if cause not in NO_RESULT_CAUSES:
         raise ValueError(
@@ -334,11 +305,8 @@ def no_result(pool: Pool, *, round: int, item_id: str, cause: str,
 
 
 def byes(pool: Pool) -> list[tuple[int, str]]:
-    """``(round, item_id)`` for every bye, derived from the no-result ledger.
-
-    A bye is the only no-result the standings table counts, because it is the
-    only one the draw hands out and therefore the only one that has to be
-    shared fairly.
+    """``(round, item_id)`` per bye from the no-result ledger; the only
+    no-result standings count, because it is the only one shared fairly.
     """
     return [
         (entry.round, entry.item_id)
@@ -352,11 +320,8 @@ def content_digest(content: str) -> str:
 
 
 def item_from_payload(payload: dict) -> Item:
-    """Build an Item from a judge display payload.
-
-    The id and the hashed content both derive from the payload itself, so the
-    same work order enqueued twice is the same entrant without anybody having
-    to allocate ids.
+    """Item whose id and hashed content both derive from the payload, so the
+    same work order enqueued twice is the same entrant.
     """
     content = json.dumps(payload, sort_keys=True, ensure_ascii=False)
     return Item(id=content_digest(content)[:16], content=content, payload=payload)
@@ -364,10 +329,8 @@ def item_from_payload(payload: dict) -> Item:
 
 def pair_key(content_a: str, content_b: str, rubric_id: str,
              rubric_version: int) -> str:
-    """sha256(item contents, order-normalised, + rubric id + rubric version).
-
-    Order-normalised because "have these two met?" is symmetric: the same two
-    items must key identically whichever side the judge saw them on.
+    """sha256(order-normalised contents + rubric id + rubric version);
+    symmetric so the same pair keys identically either way round.
     """
     first, second = sorted([content_a, content_b])
     digest = hashlib.sha256()
@@ -386,11 +349,8 @@ def new_pool(items: Iterable[Item], *, rubric_id: str, rubric_version: int,
 
 
 def add_item(pool: Pool, item: Item) -> Item:
-    """Enter an item into the pool at zero points.
-
-    An item generated after round two enters here and plays from there;
-    nothing already judged is re-asked, because the pair keys of decided
-    matches are untouched.
+    """Enter an item at zero points; decided matches keep their pair keys, so
+    nothing is re-asked.
     """
     pool.items[item.id] = item
     return item
@@ -401,40 +361,25 @@ def active_ids(pool: Pool) -> list[str]:
 
 
 def rounds_total(pool: Pool) -> int:
-    """``ceil(log2 N)`` over every item that ever entered the pool.
-
-    Counting entrants rather than survivors keeps the schedule stable when a
-    discard shrinks the pool mid-campaign, and lengthens it when late items
-    arrive.
+    """``ceil(log2 N)`` over every item that ever entered (stable under
+    discards, grows with late arrivals).
     """
     n = len(pool.items)
     return 0 if n < 2 else math.ceil(math.log2(n))
 
 
 def max_rounds(pool: Pool) -> int:
-    """The most rounds a pool can still seat: ``n - 1`` over the SURVIVORS.
-
-    Every two active items may meet exactly once, so after ``n - 1`` rounds
-    the no-rematch rule has no legal pairing left and any further draw is an
-    all-bye round. Counts survivors, not entrants, because a discarded item
-    is never paired again -- the mirror of :func:`rounds_total`, which counts
-    entrants so the schedule does not shrink under a discard.
+    """``n - 1`` over the SURVIVORS: after that the no-rematch rule leaves no
+    legal pairing. Mirrors :func:`rounds_total`, which counts entrants.
     """
     n = len(active_ids(pool))
     return 0 if n < 2 else n - 1
 
 
-def rounds_cap(pool: Pool, override: Optional[int] = None) -> int:
-    """How many rounds this campaign plays: :func:`rounds_total` by default.
-
-    The default yields a full ordering. A campaign may set a shorter cap:
-    stopping early costs RESOLUTION, not validity, because every item has a
-    score after every round -- so a caller that stops at round 3 of 6 gets a
-    coarser ordering, never an error. Rounds are a dial, not a structural
-    constant.
-
-    A cap below one is refused: a tournament that plays no round has ordered
-    nothing, and answering that with a coarse ordering would be a lie.
+def rounds_cap(pool: Pool, override: int | None = None) -> int:
+    """Rounds this campaign plays: :func:`rounds_total` unless overridden. A
+    shorter cap yields a coarser ordering, never an error; a cap below one
+    is refused.
     """
     if override is None:
         return rounds_total(pool)
@@ -449,21 +394,21 @@ def rounds_cap(pool: Pool, override: Optional[int] = None) -> int:
 
 
 def rounds_remaining(pool: Pool, rounds_played: int, *,
-                     override: Optional[int] = None) -> int:
+                     override: int | None = None) -> int:
     return max(0, rounds_cap(pool, override) - rounds_played)
 
 
 def is_settled(pool: Pool, rounds_played: int, *,
-               override: Optional[int] = None) -> bool:
-    """True once the cap is reached: the ordering is as resolved as this
-    campaign asked for, and drawing again could only repeat pairs."""
+               override: int | None = None) -> bool:
+    """True once the cap is reached; drawing again could only repeat pairs."""
     return rounds_remaining(pool, rounds_played, override=override) == 0
 
 
 def unplayed_pairs(pool: Pool) -> list[tuple[str, str]]:
-    """Every pair of active items that has not met under the current rubric
-    version. Empty means the comparison space is exhausted -- a different
-    terminal state from the cap being reached."""
+    """Pairs of active items that have not met under the current rubric
+    version; empty means the comparison space is exhausted (distinct from
+    the cap).
+    """
     ids = active_ids(pool)
     played = played_keys(pool)
     return [
@@ -475,13 +420,7 @@ def unplayed_pairs(pool: Pool) -> list[tuple[str, str]]:
 
 
 def has_pairable_pair(pool: Pool) -> bool:
-    ids = active_ids(pool)
-    played = played_keys(pool)
-    for index, a in enumerate(ids):
-        for b in ids[index + 1:]:
-            if _key_for(pool, a, b) not in played:
-                return True
-    return False
+    return bool(unplayed_pairs(pool))
 
 
 def is_stale(pool: Pool, result: Result) -> bool:
@@ -494,9 +433,8 @@ def live_results(pool: Pool) -> list[Result]:
 
 
 def played_keys(pool: Pool) -> set[str]:
-    """Every pair already put to a judge -- scored or skipped.
-
-    See ASKED_IS_NOT_PLAYED_SO_A_SKIPPED_PAIR_IS_REMEMBERED_WITHOUT_BEING_SCORED.
+    """Every pair already put to a judge, scored or skipped (see
+    ASKED_IS_NOT_PLAYED_SO_A_SKIPPED_PAIR_IS_REMEMBERED_WITHOUT_BEING_SCORED).
     """
     asked = {r.pair_key for r in live_results(pool)}
     asked.update(n.pair_key for n in pool.no_results if n.pair_key is not None)
@@ -521,7 +459,7 @@ def _stats(pool: Pool) -> dict[str, dict[str, int]]:
         for item_id in active_ids(pool)
     }
     for result in live_results(pool):
-        for side, item_id in (("a", result.item_a), ("b", result.item_b)):
+        for side, item_id in ((OUTCOME_A, result.item_a), (OUTCOME_B, result.item_b)):
             row = stats.get(item_id)
             if row is None:
                 continue
@@ -536,20 +474,14 @@ def _stats(pool: Pool) -> dict[str, dict[str, int]]:
                 row["losses"] += 1
                 row["points"] += LOSS_POINTS
     for _round, item_id in byes(pool):
-        row = stats.get(item_id)
-        if row is None:
-            continue
-        row["byes"] += 1
+        if item_id in stats:
+            stats[item_id]["byes"] += 1
     return stats
 
 
 def standings(pool: Pool) -> list[Standing]:
-    """The points table, best first. Discarded items are absent, not zero.
-
-    An item that has not been compared carries rank 0, not a position: an
-    unplayed item sorts level with every other unplayed item, and numbering
-    them would publish an order that no judgement established. This is the
-    same rule `WorkOrder.TournamentStanding` enforces on the way in.
+    """Points table, best first; discarded items absent. An uncompared item
+    carries rank 0, the rule `WorkOrder.TournamentStanding` enforces.
     """
     stats = _stats(pool)
     ordered = sorted(
@@ -566,16 +498,12 @@ def standings(pool: Pool) -> list[Standing]:
     return out
 
 
-def standing_for(pool: Pool, item_id: str) -> Optional[Standing]:
-    for standing in standings(pool):
-        if standing.item_id == item_id:
-            return standing
-    return None
+def standing_for(pool: Pool, item_id: str) -> Standing | None:
+    return next((s for s in standings(pool) if s.item_id == item_id), None)
 
 
 def pairing_order(pool: Pool) -> list[str]:
-    """Matches played ascending, then points descending: the pairing order
-    for every round after the first."""
+    """Played ascending, then points descending."""
     stats = _stats(pool)
     return sorted(
         stats,
@@ -611,7 +539,7 @@ def _search(order: tuple[str, ...], played: set[str], pool: Pool,
     if len(order) < 2:
         return [], list(order)
     head = order[0]
-    best: Optional[tuple[list[tuple[str, str, str]], list[str]]] = None
+    best: tuple[list[tuple[str, str, str]], list[str]] | None = None
     for j in range(1, len(order)):
         key = _key_for(pool, head, order[j])
         if key in played:
@@ -633,12 +561,9 @@ def _search(order: tuple[str, ...], played: set[str], pool: Pool,
 
 
 def pair_round(pool: Pool, number: int) -> Round:
-    """Pair one round. Round one is a seeded shuffle; later rounds pair
-    neighbours in :func:`pairing_order`, skipping rematches.
-
-    An odd pool yields exactly one bye. An item the no-rematch rule leaves
-    without any legal opponent also sits the round out as a bye -- never as a
-    repeat of a comparison somebody already made.
+    """Round one: seeded shuffle; later rounds pair neighbours in
+    :func:`pairing_order`, skipping rematches. An odd pool yields one bye;
+    an item with no legal opponent also byes.
     """
     order = _round_order(pool, number)
     sitting_out: list[str] = []
@@ -660,20 +585,24 @@ def pair_round(pool: Pool, number: int) -> Round:
 
 
 def record(pool: Pool, *, round: int, item_a: str, item_b: str, verdict: str,
-           rubric_id: Optional[str] = None, rubric_version: Optional[int] = None,
-           default_outcome=_UNSET, db_path: Optional[str] = None,
-           domain_id: Optional[int] = None) -> Optional[Result]:
-    """Record one judged comparison. Returns None when it produced no result.
-
-    A discard verdict is not a result: the NAMED side leaves the pool and the
-    other side is untouched. A skip is not a result either: neither side is
-    ejected and neither is scored. Both leave through :func:`no_result`, so
-    the items still in the pool keep the played count they had and
-    pairing_order seats them like byed items. Anything else appends a Result
-    keyed to the pair under the rubric version it was judged at, which is what
-    makes a later rubric bump able to stale it.
+           rubric_id: str | None = None, rubric_version: int | None = None,
+           default_outcome=_UNSET, db_path: str | None = None,
+           domain_id: int | None = None) -> Result | None:
+    """Record one judged comparison; None when it produced no result (a
+    discard ejects the NAMED side only, a skip ejects and scores nobody,
+    both via :func:`no_result`). Otherwise appends a Result keyed under the
+    current rubric version.
     """
     outcome = outcome_for_verdict(verdict, default_outcome)
+    if rubric_id is None:
+        rubric_id = pool.rubric_id
+    if rubric_version is None:
+        rubric_version = pool.rubric_version
+
+    def key():
+        return pair_key(pool.content(item_a), pool.content(item_b),
+                        rubric_id, rubric_version)
+
     if outcome in NO_RESULT_OUTCOMES:
         ejected = {OUTCOME_DISCARD_A: item_a,
                    OUTCOME_DISCARD_B: item_b}.get(outcome)
@@ -681,53 +610,31 @@ def record(pool: Pool, *, round: int, item_a: str, item_b: str, verdict: str,
             discard(pool, ejected, verdict, round=round,
                     opponent=item_b if ejected == item_a else item_a,
                     db_path=db_path, domain_id=domain_id)
-        judged_here = verdict in VERDICT_OUTCOMES
-        asked = None if (ejected is not None or not judged_here) else pair_key(
-            pool.content(item_a), pool.content(item_b),
-            rubric_id if rubric_id is not None else pool.rubric_id,
-            rubric_version if rubric_version is not None else pool.rubric_version,
-        )
+        asked = key() if ejected is None and verdict in VERDICT_OUTCOMES else None
         for item_id in (item_a, item_b):
             if item_id != ejected:
                 no_result(pool, round=round, item_id=item_id,
                           cause=NO_RESULT_CAUSE_FOR_OUTCOME[outcome],
                           pair_key=asked)
         return None
-    result = Result(
-        round=round,
-        item_a=item_a,
-        item_b=item_b,
-        verdict=verdict,
-        outcome=outcome,
-        pair_key=pair_key(
-            pool.content(item_a), pool.content(item_b),
-            rubric_id if rubric_id is not None else pool.rubric_id,
-            rubric_version if rubric_version is not None else pool.rubric_version,
-        ),
-        rubric_id=rubric_id if rubric_id is not None else pool.rubric_id,
-        rubric_version=(rubric_version if rubric_version is not None
-                        else pool.rubric_version),
-    )
+    result = Result(round=round, item_a=item_a, item_b=item_b, verdict=verdict,
+                    outcome=outcome, pair_key=key(), rubric_id=rubric_id,
+                    rubric_version=rubric_version)
     pool.results.append(result)
     return result
 
 
-def record_match(pool: Pool, match: Match, verdict: str, **kwargs) -> Optional[Result]:
+def record_match(pool: Pool, match: Match, verdict: str, **kwargs) -> Result | None:
     return record(pool, round=match.round, item_a=match.item_a,
                   item_b=match.item_b, verdict=verdict, **kwargs)
 
 
 def discard(pool: Pool, item_id: str, verdict: str, *, round: int = 0,
-            opponent: Optional[str] = None, db_path: Optional[str] = None,
-            domain_id: Optional[int] = None) -> Discard:
-    """Remove ONE item from the pool for good.
-
-    The verdict names which side of the pairing is ejected, and only that
-    item leaves: the opponent stays in the pool with nothing recorded about
-    it. The ejected item is never paired again and never appears in
-    standings. When a ``db_path`` is given, every still-pending judge queue
-    row that shows this item is cancelled in the same breath -- otherwise a
-    judge who threw an item out keeps being shown it.
+            opponent: str | None = None, db_path: str | None = None,
+            domain_id: int | None = None) -> Discard:
+    """Remove ONE item (the side the verdict names) for good; the opponent is
+    untouched. With ``db_path``, every still-pending queue row showing the
+    item is cancelled.
     """
     if verdict not in DISCARD_VERDICTS:
         raise ValueError(
@@ -745,36 +652,19 @@ def discard(pool: Pool, item_id: str, verdict: str, *, round: int = 0,
 
 
 def discards(pool: Pool) -> list[Discard]:
-    """The discard set: every item that left the pool, with the verdict that
-    caused it. Reported separately from standings by design."""
+    """Every item that left the pool, with the verdict; separate from standings."""
     return sorted(pool.discarded.values(), key=lambda d: (d.round, d.item_id))
 
 
 def history(pool: Pool) -> list[HistoryEntry]:
     """Every recorded comparison, stale ones flagged rather than dropped."""
-    return [
-        HistoryEntry(
-            round=r.round,
-            item_a=r.item_a,
-            item_b=r.item_b,
-            verdict=r.verdict,
-            outcome=r.outcome,
-            pair_key=r.pair_key,
-            rubric_id=r.rubric_id,
-            rubric_version=r.rubric_version,
-            stale=is_stale(pool, r),
-        )
-        for r in pool.results
-    ]
+    return [HistoryEntry(**vars(r), stale=is_stale(pool, r)) for r in pool.results]
 
 
 def revise_rubric(pool: Pool, *, rubric_version: int,
-                  rubric_id: Optional[str] = None) -> Pool:
-    """Point the pool at a new rubric version.
-
-    Every match judged under the old one degrades to stale in place: visible
-    in history, worth no points, and re-pairable because the new version keys
-    the pair differently.
+                  rubric_id: str | None = None) -> Pool:
+    """Point the pool at a new rubric version; old matches go stale in place
+    (in history, no points, re-pairable).
     """
     pool.rubric_version = rubric_version
     if rubric_id is not None:
@@ -796,12 +686,9 @@ def _payload_item_ids(payload: dict) -> set[str]:
 
 
 def cancel_pending(db_path: str, item_ids: Iterable[str], *, reason: str = "",
-                   domain_id: Optional[int] = None) -> int:
-    """Cancel every outstanding judge queue row that shows one of these items.
-
-    Returns the number of rows flipped to ``cancelled``. Rows already resolved
-    are left exactly as they are: a discard withdraws future work, it never
-    rewrites a judgement somebody already made.
+                   domain_id: int | None = None) -> int:
+    """Cancel outstanding judge queue rows showing these items; returns rows
+    flipped to ``cancelled``. Resolved rows are untouched.
     """
     wanted = set(item_ids)
     if not wanted:
@@ -838,8 +725,7 @@ def cancel_pending(db_path: str, item_ids: Iterable[str], *, reason: str = "",
 
 
 def format_standings(pool: Pool, *, label_for=None) -> str:
-    """Render the points table as text. The queue reads this; the judging
-    surface never does -- showing a score anchors the next comparison."""
+    """Points table as text for the queue; the judging surface never shows scores."""
     label = label_for or (lambda item_id: item_id)
     header = f"{'#':>3}  {'points':>6} {'played':>6} {'W':>3} {'D':>3} {'L':>3} {'bye':>3}  item"
     lines = [header, "-" * len(header)]

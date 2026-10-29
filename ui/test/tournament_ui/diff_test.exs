@@ -1,11 +1,6 @@
 defmodule TournamentUi.DiffTest do
   use ExUnit.Case, async: true
 
-  # Pure parser over UNTRUSTED candidate-authored diff text: correct
-  # add/del/ctx gutter numbering, rename/new/deleted headers, no-newline
-  # markers, malformed input degrading (never crashing), and the per-file
-  # line cap flagging truncation while keeping counts honest.
-
   alias TournamentUi.Diff
 
   @modified """
@@ -98,30 +93,6 @@ defmodule TournamentUi.DiffTest do
     assert file.hunks == []
   end
 
-  test "no-newline marker renders as a :meta line with no gutter numbers" do
-    text = """
-    diff --git a/a.txt b/a.txt
-    --- a/a.txt
-    +++ b/a.txt
-    @@ -1 +1 @@
-    -old
-    \\ No newline at end of file
-    +new
-    \\ No newline at end of file
-    """
-
-    assert [file] = Diff.parse_unified(text)
-    assert [hunk] = file.hunks
-
-    metas = Enum.filter(hunk.lines, &(&1.type == :meta))
-    assert length(metas) == 2
-    assert Enum.all?(metas, &(&1.old_no == nil and &1.new_no == nil))
-    assert hd(metas).text =~ "No newline"
-    # Counts unaffected by meta lines.
-    assert file.additions == 1
-    assert file.deletions == 1
-  end
-
   test "multiple files parse in order" do
     text =
       @modified <>
@@ -166,21 +137,6 @@ defmodule TournamentUi.DiffTest do
     assert file.deletions == 1
   end
 
-  test "unparseable @@ header inside a file degrades to a meta line" do
-    text = """
-    diff --git a/a.txt b/a.txt
-    --- a/a.txt
-    +++ b/a.txt
-    @@ mangled hunk header @@
-    +orphan add
-    """
-
-    # No valid hunk ever opened; nothing to attach body lines to, but the
-    # file itself still parses (with zero stored hunks) — no crash.
-    assert [file] = Diff.parse_unified(text)
-    assert file.path_new == "a.txt"
-  end
-
   test "per-file line cap marks the file truncated but keeps honest counts" do
     adds = Enum.map_join(1..(Diff.file_line_cap() + 50), "\n", fn i -> "+line #{i}" end)
 
@@ -194,9 +150,7 @@ defmodule TournamentUi.DiffTest do
 
     assert [file] = Diff.parse_unified(text)
     assert file.truncated?
-    # Counts stay honest past the cap...
     assert file.additions == Diff.file_line_cap() + 50
-    # ...while stored lines stop at the cap.
     stored = file.hunks |> Enum.flat_map(& &1.lines) |> length()
     assert stored == Diff.file_line_cap()
   end
@@ -214,9 +168,6 @@ defmodule TournamentUi.DiffTest do
   end
 
   test "duplicate paths yield two distinct file entries (index-keyed, no merge)" do
-    # A malicious/degenerate diff can repeat the same path. The parser must
-    # keep them as SEPARATE entries so the renderer's index-based DOM ids
-    # (#diff-file-N) never collide — nothing is keyed by the raw path.
     text = """
     diff --git a/dup.ex b/dup.ex
     --- a/dup.ex

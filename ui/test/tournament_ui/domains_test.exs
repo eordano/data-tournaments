@@ -1,12 +1,11 @@
 defmodule TournamentUi.DomainsTest do
   use ExUnit.Case, async: false
+  import TournamentUi.TestSeed
 
   alias TournamentUi.Domains
 
   setup do
-    home = "/tmp/dt-test-#{System.os_time(:nanosecond)}-#{System.unique_integer([:positive])}"
-    File.mkdir_p!(home)
-    System.put_env("DATA_TOURNAMENTS_HOME", home)
+    home = tmp_home!("dt-test")
 
     repo_root = File.cwd!() |> Path.join("..") |> Path.expand()
 
@@ -69,5 +68,38 @@ defmodule TournamentUi.DomainsTest do
 
   test "get/1 returns nil for unknown domains" do
     assert Domains.get("does-not-exist") == nil
+  end
+
+  test "project and goal follow the explicit link, never a matching name", %{home: home} do
+    python!(home, """
+    import os
+    os.environ['DT_OPERATOR'] = 'test-user'
+    import bin.campaigns as c
+    import bin.catalog as catalog
+    c.init()
+    catalog.create_project(name='sdk', description='Developer SDK')
+    c.create_campaign(project='sdk', name='alpha-similar', kind='bugsweep', objective='Fix lifecycle cleanup')
+    c.ensure_campaign_domain('alpha-similar', actor='test-user', sync_prompts=False)
+    """)
+
+    assert Domains.get("alpha").project_context == nil
+    linked = Enum.find(Domains.list(), & &1.project_context)
+    assert linked.project_context.project == "sdk"
+    assert linked.project_context.goal == "Fix lifecycle cleanup"
+    assert linked.project_context.campaign == "alpha-similar"
+  end
+
+  test "domains remain visible when evaluation tables are unavailable", %{home: home} do
+    python!(home, """
+    import sqlite3, os
+    conn = sqlite3.connect(os.path.join(os.environ['DATA_TOURNAMENTS_HOME'], 'judgements.db'))
+    conn.execute('DROP TABLE pending_judgement')
+    conn.commit()
+    """)
+
+    assert length(Domains.list()) == 2
+    domain = Domains.get("alpha")
+    assert domain.description == "Alpha"
+    refute domain.stats_available
   end
 end

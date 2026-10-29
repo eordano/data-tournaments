@@ -7,7 +7,9 @@ path that touches an unstubbed Langfuse method fails the test suite instead
 of silently passing on a no-op fake.
 """
 from __future__ import annotations
+
 from dataclasses import dataclass, field
+
 
 @dataclass
 class _FakePromptRow:

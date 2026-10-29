@@ -1,15 +1,6 @@
-"""Evidence-source adapters: system code that turns raw sources into frozen
-``EvidenceRef`` contracts.
-
-Each adapter is a module exposing::
-
-    collect(config: dict, *, why: str, limits: dict | None = None)
-        -> list[EvidenceRef]
-
-plus adapter-specific helpers. Trust tiers are assigned HERE, by system code
-— callers never pass tier strings. Adapters import the frozen contracts from
-``bin.landscape`` and never mutate them.
-"""
+"""Evidence-source adapters: modules exposing
+``collect(config, *, why, limits=None) -> list[EvidenceRef]``. Trust tiers are
+assigned here by system code, never by callers."""
 from __future__ import annotations
 
 from types import ModuleType
@@ -46,11 +37,9 @@ def adapter_kinds() -> tuple[str, ...]:
 
 
 def get_adapter(kind: str) -> ModuleType:
-    """Return the adapter module for ``kind``.
-
-    Raises ``KeyError`` with the known kinds listed — a typo should fail
-    loudly, not fall back to some default source.
-    """
+    """KeyError listing the known kinds on a typo; no default fallback."""
+    if kind == "git-local":
+        kind = "git_local"
     try:
         return _REGISTRY[kind]
     except KeyError:

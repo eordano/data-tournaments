@@ -1,20 +1,15 @@
-"""WorkflowSpec: a typed, judgeable plan of steps — the artifact, not the run.
-
-A WorkflowSpec describes WHAT should happen (steps, dependencies, capability
-allowlists, which steps require human approval). It carries NO runtime state:
-no approvals granted, no execution status — that lives in the workflow
-runtime (Temporal). Deploy and rollback steps are forced to
-``needs_approval=True`` at validation time so a model emitting a spec cannot
-smuggle in an unattended deploy.
-"""
+"""WorkflowSpec: a typed, judgeable plan (steps, dependencies, capability allowlists,
+approval flags) with NO runtime state; deploy/rollback steps are forced to
+``needs_approval=True`` at validation."""
 from __future__ import annotations
 
 from enum import Enum
-from typing import Any, Optional
+from typing import Any
 
 import pydantic
 
 from bin.landscape.canonical import content_digest
+
 
 class StepKind(str, Enum):
     GATHER = "gather"
@@ -35,7 +30,7 @@ class WorkflowStep(pydantic.BaseModel):
     kind: StepKind
     description: str = ""
     capabilities: tuple[str, ...] = ()
-    sandbox_profile: Optional[str] = None
+    sandbox_profile: str | None = None
     needs_approval: bool = False
     depends_on: tuple[str, ...] = ()
 
@@ -48,7 +43,7 @@ class WorkflowStep(pydantic.BaseModel):
         return v
 
     @pydantic.model_validator(mode="after")
-    def _force_approval_for_dangerous_kinds(self) -> "WorkflowStep":
+    def _force_approval_for_dangerous_kinds(self) -> WorkflowStep:
         if self.kind in APPROVAL_REQUIRED_KINDS and not self.needs_approval:
             object.__setattr__(self, "needs_approval", True)
         return self
@@ -80,7 +75,7 @@ class WorkflowSpec(pydantic.BaseModel):
         return v
 
     @pydantic.model_validator(mode="after")
-    def _validate_dag(self) -> "WorkflowSpec":
+    def _validate_dag(self) -> WorkflowSpec:
         ids = [step.id for step in self.steps]
         if len(ids) != len(set(ids)):
             raise ValueError("duplicate step ids")

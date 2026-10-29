@@ -1,48 +1,26 @@
 defmodule TournamentUi.WorkflowRunsTest do
   use ExUnit.Case, async: false
-
-  # Read-only adapter over the workflow_run Temporal projection: Python
-  # (bin/workflow_runs.py) writes; Elixir reads only. Covers list/detail,
-  # status filtering, JSON parsing, and both grace paths (no DB at all,
-  # DB without the table).
+  import TournamentUi.TestSeed
 
   alias TournamentUi.WorkflowRuns
 
-  defp repo_root, do: File.cwd!() |> Path.join("..") |> Path.expand()
-
   defp seed!(home) do
-    {out, status} =
-      System.cmd(
-        "python3",
-        [
-          "-c",
-          """
-          import os, sys
-          os.environ['DATA_TOURNAMENTS_HOME'] = '#{home}'
-          sys.path.insert(0, '#{repo_root()}')
-          from bin import workflow_runs as wr
-          a = wr.start(temporal_workflow_id='release:unity:abc123', temporal_run_id='run-a', detail={'repo': 'unity'})
-          wr.record_stage(a, stage='assemble', status='ok')
-          wr.record_stage(a, stage='canary', status='ok')
-          wr.record_stage(a, stage='approval', status='pending')
-          wr.set_status(a, 'awaiting-approval')
-          b = wr.start(temporal_workflow_id='release:unity:def456', temporal_run_id='run-b')
-          wr.record_stage(b, stage='assemble', status='failed')
-          wr.set_status(b, 'failed')
-          """
-        ],
-        env: [{"DATA_TOURNAMENTS_HOME", home}],
-        stderr_to_stdout: true
-      )
-
-    assert status == 0, "seed failed: #{out}"
+    python!(home, """
+    from bin import workflow_runs as wr
+    a = wr.start(temporal_workflow_id='release:unity:abc123', temporal_run_id='run-a', detail={'repo': 'unity'})
+    wr.record_stage(a, stage='assemble', status='ok')
+    wr.record_stage(a, stage='canary', status='ok')
+    wr.record_stage(a, stage='approval', status='pending')
+    wr.set_status(a, 'awaiting-approval')
+    b = wr.start(temporal_workflow_id='release:unity:def456', temporal_run_id='run-b')
+    wr.record_stage(b, stage='assemble', status='failed')
+    wr.set_status(b, 'failed')
+    """)
   end
 
   describe "with python-seeded runs" do
     setup do
-      home = "/tmp/dt-wfruns-#{System.os_time(:nanosecond)}-#{System.unique_integer([:positive])}"
-      File.mkdir_p!(home)
-      System.put_env("DATA_TOURNAMENTS_HOME", home)
+      home = tmp_home!("dt-wfruns")
       seed!(home)
       on_exit(fn -> File.rm_rf(home) end)
       :ok
@@ -101,8 +79,6 @@ defmodule TournamentUi.WorkflowRunsTest do
       "/tmp/dt-wfruns-notable-#{System.os_time(:nanosecond)}-#{System.unique_integer([:positive])}"
 
     File.mkdir_p!(home)
-    # A zero-byte file is a valid empty SQLite DB: opens fine, prepare
-    # fails with "no such table", the adapter returns empty.
     File.write!(Path.join(home, "judgements.db"), "")
     System.put_env("DATA_TOURNAMENTS_HOME", home)
     on_exit(fn -> File.rm_rf(home) end)

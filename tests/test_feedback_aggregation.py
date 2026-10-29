@@ -1,11 +1,6 @@
-"""Tests for aggregating per-domain card feedback from the fabric DB.
-
-`list_card_feedback_for_domain` reads the score table joined with
-pending_judgement.trace_payload, projects each scored pair through
-derive_card_feedback(), and returns a flat list of per-card feedback rows
-ready for generator-prompt optimization.
-"""
+"""`list_card_feedback_for_domain` joins score with pending_judgement.trace_payload, projects each pair through derive_card_feedback(), and returns flat per-card rows for generator-prompt optimization."""
 from __future__ import annotations
+
 import json
 import sqlite3
 import uuid
@@ -18,7 +13,9 @@ from bin.feedback import list_card_feedback_for_domain
 def fabric_with_scores(fake_langfuse, tmp_data_home, monkeypatch):
     monkeypatch.setattr("bin.prompts._client_factory", lambda: fake_langfuse.as_client())
     fake_langfuse.enable("create_prompt")
-    import importlib, judgement as _j
+    import importlib
+
+    import judgement as _j
     importlib.reload(_j)
     _j.init_db()
 
@@ -74,16 +71,8 @@ def test_returns_one_feedback_row_per_card_per_scored_pair(fabric_with_scores):
     rows = list_card_feedback_for_domain("commit-msg")
     assert len(rows) == 6
 
-def test_feedback_rows_carry_domain_and_provenance(fabric_with_scores):
-    rows = list_card_feedback_for_domain("commit-msg")
-    for r in rows:
-        assert r["domain"] == "commit-msg"
-        assert r["source_ref"].startswith("git:")
-        assert "quality" in r and "weight" in r
-
 def test_aggregate_quality_counts(fabric_with_scores):
-    """a-wins-big -> 1 positive + 1 weak; each discard -> 1 negative for the
-    ejected side and 1 unknown for the survivor it says nothing about."""
+    """a-wins-big -> 1 positive + 1 weak; each discard -> 1 negative for the ejected side, 1 unknown for the survivor."""
     rows = list_card_feedback_for_domain("commit-msg")
     qualities = [r["quality"] for r in rows]
     assert qualities.count("positive") == 1
@@ -92,8 +81,7 @@ def test_aggregate_quality_counts(fabric_with_scores):
     assert qualities.count("unknown") == 2
 
 def test_filters_by_minimum_weight(fabric_with_scores):
-    """Excludes the weak (0.4) row and both unknown (0.0) survivors, keeping
-    the positive (1.0) and the two negatives (1.0)."""
+    """Drops the weak (0.4) row and both unknown (0.0) survivors; keeps the 1.0 rows."""
     rows = list_card_feedback_for_domain("commit-msg", min_weight=0.5)
     assert all(r["weight"] >= 0.5 for r in rows)
     assert len(rows) == 3

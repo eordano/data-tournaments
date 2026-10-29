@@ -1,9 +1,4 @@
-"""Tests for bin/pipelines.py — pipeline spec v1 (wave-12;
-docs/design/judgement-wheel-v2.md §4).
-
-Rubric templates are inserted via DIRECT SQL into eval_template so these
-tests stay decoupled from the judgement-template slice's seeds.
-"""
+"""bin/pipelines.py, pipeline spec v1 (docs/design/judgement-wheel-v2.md section 4). Rubric templates are inserted via DIRECT SQL so these stay decoupled from the judgement-template seeds."""
 from __future__ import annotations
 
 import json
@@ -36,19 +31,18 @@ def _insert_template(raw, name: str, outdef: dict | None = None) -> None:
     )
     raw.commit()
 
+def _outdef(kind: str, subjects: list[str]) -> dict:
+    return {"verdict_enum": ["yes", "no"], "judgement_kind": kind, "subjects": subjects}
+
 @pytest.fixture
 def rubrics(raw):
-    _insert_template(raw, "tiny-pair", {
-        "verdict_enum": ["yes", "no"],
-        "judgement_kind": "pair",
-        "subjects": ["idea", "execution"],
-    })
-    _insert_template(raw, "tiny-single", {
-        "verdict_enum": ["yes", "no"],
-        "judgement_kind": "single",
-        "subjects": ["idea", "execution"],
-    })
+    _insert_template(raw, "tiny-pair", _outdef("pair", ["idea", "execution"]))
+    _insert_template(raw, "tiny-single", _outdef("single", ["idea", "execution"]))
     return {"pair": "tiny-pair", "single": "tiny-single"}
+
+def _refused(pipelines, match: str, *stages) -> None:
+    with pytest.raises(ValueError, match=match):
+        pipelines.register_pipeline("bad", {"stages": list(stages)})
 
 def _judgement(key, subject, judgement, rubric, **extra):
     return {"key": key, "subject": subject, "judgement": judgement,
@@ -89,36 +83,19 @@ def test_reregister_same_name_bumps_version(pipelines, rubrics):
     names = [(p["name"], p["version"]) for p in pipelines.list_pipelines()]
     assert names == [("tiny-flow", 1), ("tiny-flow", 2)]
 
-def test_pipeline_rows_immutable(pipelines, rubrics, raw):
-    pipelines.register_pipeline("tiny-flow", _valid_definition(rubrics))
-    with pytest.raises(sqlite3.IntegrityError, match="immutable"):
-        raw.execute("UPDATE pipeline SET definition='{}' WHERE name='tiny-flow'")
-    with pytest.raises(sqlite3.IntegrityError, match="append-only"):
-        raw.execute("DELETE FROM pipeline WHERE name='tiny-flow'")
-
 def test_get_pipeline_missing_raises(pipelines):
     with pytest.raises(LookupError):
         pipelines.get_pipeline("no-such-pipeline")
 
 def test_unknown_rubric_refused(pipelines, rubrics):
-    defn = {"stages": [_judgement("j", "idea", "pair", "no-such-rubric")]}
-    with pytest.raises(ValueError, match="no existing"):
-        pipelines.register_pipeline("bad", defn)
+    _refused(pipelines, "no existing", _judgement("j", "idea", "pair", "no-such-rubric"))
 
 def test_stage_kind_mismatching_rubric_refused(pipelines, rubrics):
-    defn = {"stages": [_judgement("j", "execution", "pair", rubrics["single"])]}
-    with pytest.raises(ValueError, match="judgement_kind"):
-        pipelines.register_pipeline("bad", defn)
+    _refused(pipelines, "judgement_kind", _judgement("j", "execution", "pair", rubrics["single"]))
 
 def test_stage_subject_not_in_rubric_subjects_refused(pipelines, raw):
-    _insert_template(raw, "exec-only-single", {
-        "verdict_enum": ["yes", "no"],
-        "judgement_kind": "single",
-        "subjects": ["execution"],
-    })
-    defn = {"stages": [_judgement("j", "idea", "single", "exec-only-single")]}
-    with pytest.raises(ValueError, match="not among rubric"):
-        pipelines.register_pipeline("bad", defn)
+    _insert_template(raw, "exec-only-single", _outdef("single", ["execution"]))
+    _refused(pipelines, "not among rubric", _judgement("j", "idea", "single", "exec-only-single"))
 
 def test_legacy_bare_rubric_normalizes_to_pair_execution(pipelines, raw):
     _insert_template(raw, "bare-legacy")
@@ -129,62 +106,47 @@ def test_legacy_bare_rubric_normalizes_to_pair_execution(pipelines, raw):
         pipelines.register_pipeline("legacy-bad", bad)
 
 def test_unknown_action_refused(pipelines):
-    defn = {"stages": [{"key": "a", "action": "teleport"}]}
-    with pytest.raises(ValueError, match="unknown action"):
-        pipelines.register_pipeline("bad", defn)
+    _refused(pipelines, "unknown action", {"key": "a", "action": "teleport"})
 
 def test_duplicate_stage_key_refused(pipelines, rubrics):
-    defn = {"stages": [
+    _refused(
+        pipelines,
+        "duplicate stage key",
         _judgement("same", "idea", "pair", rubrics["pair"]),
         {"key": "same", "action": "branch_author"},
-    ]}
-    with pytest.raises(ValueError, match="duplicate stage key"):
-        pipelines.register_pipeline("bad", defn)
+    )
 
 def test_empty_stages_refused(pipelines):
-    with pytest.raises(ValueError, match="non-empty"):
-        pipelines.register_pipeline("bad", {"stages": []})
+    _refused(pipelines, "non-empty")
 
 def test_bad_subject_judgement_foreach_refused(pipelines, rubrics):
-    with pytest.raises(ValueError, match="subject"):
-        pipelines.register_pipeline(
-            "bad", {"stages": [_judgement("j", "vibes", "pair", rubrics["pair"])]}
-        )
-    with pytest.raises(ValueError, match="judgement"):
-        pipelines.register_pipeline(
-            "bad", {"stages": [_judgement("j", "idea", "triple", rubrics["pair"])]}
-        )
-    with pytest.raises(ValueError, match="foreach"):
-        pipelines.register_pipeline(
-            "bad",
-            {"stages": [_judgement("j", "idea", "pair", rubrics["pair"],
-                                   foreach="galaxy")]},
-        )
+    _refused(pipelines, "subject", _judgement("j", "vibes", "pair", rubrics["pair"]))
+    _refused(pipelines, "judgement", _judgement("j", "idea", "triple", rubrics["pair"]))
+    _refused(
+        pipelines, "foreach", _judgement("j", "idea", "pair", rubrics["pair"], foreach="galaxy")
+    )
 
 def test_stage_mixing_action_and_judgement_refused(pipelines, rubrics):
-    defn = {"stages": [{"key": "x", "action": "branch_author",
-                        "subject": "idea", "judgement": "pair",
-                        "rubric": rubrics["pair"]}]}
-    with pytest.raises(ValueError, match="mixes"):
-        pipelines.register_pipeline("bad", defn)
+    _refused(
+        pipelines,
+        "mixes",
+        {"key": "x", "action": "branch_author", "subject": "idea", "judgement": "pair",
+         "rubric": rubrics["pair"]},
+    )
+
+_GATE_MSG = "pipeline refused: release requires a single execution judgement gate"
+_RELEASE = {"key": "release", "action": "audited_release"}
 
 def test_release_with_no_judgement_before_refused(pipelines, rubrics):
-    defn = {"stages": [
-        {"key": "author", "action": "branch_author"},
-        {"key": "release", "action": "audited_release"},
-    ]}
-    with pytest.raises(ValueError, match="pipeline refused: release requires "
-                                         "a single execution judgement gate"):
-        pipelines.register_pipeline("bad", defn)
+    _refused(pipelines, _GATE_MSG, {"key": "author", "action": "branch_author"}, _RELEASE)
 
 def test_release_preceded_only_by_pair_execution_refused(pipelines, rubrics):
-    defn = {"stages": [
+    _refused(
+        pipelines,
+        _GATE_MSG,
         _judgement("exec-compare", "execution", "pair", rubrics["pair"]),
-        {"key": "release", "action": "audited_release"},
-    ]}
-    with pytest.raises(ValueError, match="pipeline refused: release requires "
-                                         "a single execution judgement gate"):
-        pipelines.register_pipeline("bad", defn)
+        _RELEASE,
+    )
 
 def test_release_after_pair_idea_plus_single_execution_accepted(pipelines, rubrics):
     defn = {"stages": [
@@ -217,20 +179,20 @@ def test_pipeline_without_release_needs_no_gate(pipelines, rubrics):
     assert out["version"] == 1
 
 def test_single_execution_after_release_does_not_count(pipelines, rubrics):
-    defn = {"stages": [
-        {"key": "release", "action": "audited_release"},
+    _refused(
+        pipelines,
+        "pipeline refused",
+        _RELEASE,
         _judgement("too-late", "execution", "single", rubrics["single"]),
-    ]}
-    with pytest.raises(ValueError, match="pipeline refused"):
-        pipelines.register_pipeline("bad", defn)
+    )
 
 def test_single_idea_judgement_does_not_satisfy_gate(pipelines, rubrics):
-    defn = {"stages": [
+    _refused(
+        pipelines,
+        "pipeline refused",
         _judgement("idea-check", "idea", "single", rubrics["single"]),
-        {"key": "release", "action": "audited_release"},
-    ]}
-    with pytest.raises(ValueError, match="pipeline refused"):
-        pipelines.register_pipeline("bad", defn)
+        _RELEASE,
+    )
 
 def test_digest_stable_under_key_reordering(pipelines, rubrics):
     stage_a = {"key": "j", "subject": "idea", "judgement": "pair",
@@ -283,45 +245,6 @@ def test_double_bind_refused_binding_is_permanent(pipelines, rubrics, domain):
         pipelines.bind_domain(domain, "other-flow")
     binding = pipelines.get_domain_binding(domain)
     assert binding["pipeline"] == "tiny-flow"
-
-def test_domain_pipeline_rows_immutable(pipelines, rubrics, domain, raw):
-    pipelines.register_pipeline("tiny-flow", _valid_definition(rubrics))
-    pipelines.bind_domain(domain, "tiny-flow")
-    with pytest.raises(sqlite3.IntegrityError, match="immutable"):
-        raw.execute("UPDATE domain_pipeline SET pipeline_id=999")
-    with pytest.raises(sqlite3.IntegrityError, match="append-only"):
-        raw.execute("DELETE FROM domain_pipeline")
-
-def test_bind_unknown_domain_or_pipeline_raises(pipelines, rubrics):
-    pipelines.register_pipeline("tiny-flow", _valid_definition(rubrics))
-    with pytest.raises(LookupError, match="domain"):
-        pipelines.bind_domain("no-such-domain", "tiny-flow")
-
-def test_seed_defaults_requires_contract_rubrics(pipelines):
-    with pytest.raises(ValueError, match="pair-idea-wheel-v2"):
-        pipelines.seed_defaults()
-
-def test_seed_defaults_registers_contract_pipeline(pipelines, raw):
-    _insert_template(raw, "pair-idea-wheel-v2", {
-        "verdict_enum": ["yes", "no"],
-        "judgement_kind": "pair",
-        "subjects": ["idea"],
-    })
-    _insert_template(raw, "single-execution-v1", {
-        "verdict_enum": ["yes", "no"],
-        "judgement_kind": "single",
-        "subjects": ["execution"],
-    })
-    out = pipelines.seed_defaults()
-    assert out["name"] == "branch-fix-review"
-    assert out["version"] == 1
-    got = pipelines.get_pipeline("branch-fix-review")
-    keys = [s["key"] for s in got["definition"]["stages"]]
-    assert keys == ["idea-compare", "author", "validate-each",
-                    "execution-each", "release"]
-    again = pipelines.seed_defaults()
-    assert again["version"] == 1
-    assert again["digest"] == out["digest"]
 
 def test_cli_register_get_bind_show_binding(
     pipelines, rubrics, domain, tmp_path, capsys

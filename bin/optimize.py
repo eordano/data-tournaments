@@ -1,21 +1,13 @@
 """Conservative GEPA + context-playbook optimization for the judge.
 
-The optimizer uses only human labels, creates deterministic train/validation/
-holdout partitions, lets GEPA discover lessons from rich trace feedback, then
-uses a separate curator model to merge those lessons into an incremental
-playbook. The production seed is retained unless the curated candidate beats it
-on the untouched holdout set.
-
-Promotion is four conjuncts — effective playbook change, the improvement
-margin, exact accuracy and invalid rate — and the run row records which one
-decided the outcome. The margin itself carries provenance (caller,
-OPTIMIZER_MIN_IMPROVEMENT, or DEFAULT_MIN_IMPROVEMENT) and the holdout size
-it needs to mean anything: on N holdout examples no improvement can land
-between 0 and 1/N, so a margin finer than that is a threshold nothing can
-fail. A run whose improvement clears the configured margin but not one
-holdout example is reported as insufficient-evidence, never accepted.
-
-Output is line-oriented so Phoenix can tail it directly.
+Human labels only; deterministic train/validation/holdout splits; GEPA lessons are
+merged by a separate curator into an incremental playbook; the production seed stays
+unless the candidate beats it on the holdout. Promotion is four conjuncts (effective
+playbook change, improvement margin, exact accuracy, invalid rate) and the run row
+records the decider. The margin carries provenance (caller, OPTIMIZER_MIN_IMPROVEMENT,
+or DEFAULT_MIN_IMPROVEMENT); on N holdout examples no improvement lands between 0 and
+1/N, so a run that clears the margin but not one example is insufficient-evidence,
+never accepted. Output is line-oriented for Phoenix to tail.
 """
 from __future__ import annotations
 
@@ -25,14 +17,12 @@ import json
 import math
 import os
 import re
-import sqlite3
 import sys
 import time
 import uuid
 from contextlib import redirect_stdout
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Optional
 
 os.environ.setdefault(
     "DSPY_CACHEDIR",
@@ -43,6 +33,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import dspy
 
+from bin import dbutil
 from bin import judgement as _judgement
 from bin import llm_config as _llm_config
 from bin import prompts as _prompts
@@ -71,11 +62,10 @@ assert VERDICTS == {
     for verdict in definition["verdict_enum"]
 }, THE_OPTIMIZER_GRADES_AGAINST_THE_RUBRIC_THE_JUDGE_WAS_HANDED
 
-DATA_HOME = lambda: Path(os.environ.get("DATA_TOURNAMENTS_HOME", "/tmp/data-tournaments"))
-DB_PATH = lambda: DATA_HOME() / "judgements.db"
+_CARD_FIELDS = (("title", "(no title)"), ("body", "(empty)"), ("source_ref", ""))
 
 def load_trainset(
-    rubric: str = DEFAULT_RUBRIC, *, domain: Optional[str] = None
+    rubric: str = DEFAULT_RUBRIC, *, domain: str | None = None
 ) -> list[dspy.Example]:
     """Load valid human preferences for one rubric and optional domain."""
     sql = """
@@ -97,8 +87,7 @@ def load_trainset(
         params.append(domain)
     sql += " ORDER BY s_v.created_at ASC, p.id ASC"
 
-    conn = sqlite3.connect(f"file:{DB_PATH()}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
+    conn = dbutil.connect(readonly=True)
     out: list[dspy.Example] = []
     try:
         for row in conn.execute(sql, params):
@@ -112,28 +101,20 @@ def load_trainset(
             b = payload.get("card_b") or {}
             if not (a.get("title") or a.get("body")) or not (b.get("title") or b.get("body")):
                 continue
-            fingerprint = _example_fingerprint(a, b)
+            inputs = {
+                f"card_{side}_{field}": card.get(field, default)
+                for side, card in (("a", a), ("b", b))
+                for field, default in _CARD_FIELDS
+            }
             out.append(
                 dspy.Example(
                     example_id=str(row["pending_id"]),
-                    example_fingerprint=fingerprint,
+                    example_fingerprint=_example_fingerprint(a, b),
                     domain_name=row["domain_name"],
-                    card_a_title=a.get("title", "(no title)"),
-                    card_a_body=a.get("body", "(empty)"),
-                    card_a_source_ref=a.get("source_ref", ""),
-                    card_b_title=b.get("title", "(no title)"),
-                    card_b_body=b.get("body", "(empty)"),
-                    card_b_source_ref=b.get("source_ref", ""),
+                    **inputs,
                     verdict=row["verdict"],
                     confidence=row["confidence"],
-                ).with_inputs(
-                    "card_a_title",
-                    "card_a_body",
-                    "card_a_source_ref",
-                    "card_b_title",
-                    "card_b_body",
-                    "card_b_source_ref",
-                )
+                ).with_inputs(*inputs)
             )
     finally:
         conn.close()
@@ -141,10 +122,7 @@ def load_trainset(
 
 def _example_fingerprint(a: dict, b: dict) -> str:
     cards = sorted(
-        [
-            [a.get("title", ""), a.get("body", ""), a.get("source_ref", "")],
-            [b.get("title", ""), b.get("body", ""), b.get("source_ref", "")],
-        ]
+        [card.get(field, "") for field, _default in _CARD_FIELDS] for card in (a, b)
     )
     canonical = json.dumps(cards, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(canonical.encode()).hexdigest()
@@ -250,7 +228,7 @@ class ExampleOutcome:
     gold: str
     predicted: str
     score: float
-    error: Optional[str] = None
+    error: str | None = None
 
 @dataclass(frozen=True)
 class EvaluationSummary:
@@ -363,23 +341,14 @@ def _json_object(value: str) -> dict:
     return parsed
 
 def _scope_deltas(deltas: list, domain: str) -> list:
-    """Domain-scoped runs must not mint or claim global/foreign lessons.
-
-    Every delta from a scoped run is forced into the active domain — even if
-    the curator explicitly claimed another domain. Global (domain-less) runs
-    pass through unchanged.
-    """
+    """Domain-scoped runs force every delta into the active domain; global runs pass
+    through."""
     if not domain:
         return deltas
     return [{**item, "domain": domain} for item in deltas]
 
 def _playbook_change_stats(existing, merged) -> dict:
-    """Per-op breakdown of what a merge actually did to the playbook.
-
-    ``len(merged) - len(existing)`` is meaningless once retire/prune ops
-    exist (a run that retires two entries and adds one nets -1), so callers
-    gate on real change instead of net growth.
-    """
+    """Per-op merge breakdown; net length is meaningless once retire/prune exist."""
     existing_by_id = {entry.id: entry for entry in existing}
     merged_by_id = {entry.id: entry for entry in merged}
     return {
@@ -440,27 +409,26 @@ def _extract_instructions(program) -> str:
             return instructions
     raise RuntimeError("GEPA returned a program without optimized predictor instructions")
 
-def _build_lm(model: Optional[str] = None, max_tokens: int = 16000) -> dspy.LM:
+def _build_lm(model: str | None = None, max_tokens: int = 16000) -> dspy.LM:
     return _build_role_lm(model, temperature=0.0, max_tokens=max_tokens)
 
-def _build_reflection_lm(model: Optional[str] = None) -> dspy.LM:
-    cfg = _llm_config.optimizer_lm_config("reflection", model)
+def _build_optimizer_lm(role: str, model: str | None) -> dspy.LM:
+    cfg = _llm_config.optimizer_lm_config(role, model)
     return _build_role_lm(cfg.model, temperature=cfg.temperature, max_tokens=cfg.max_tokens)
 
-def _build_curator_lm(model: Optional[str] = None) -> dspy.LM:
-    cfg = _llm_config.optimizer_lm_config("curator", model)
-    return _build_role_lm(cfg.model, temperature=cfg.temperature, max_tokens=cfg.max_tokens)
+def _build_reflection_lm(model: str | None = None) -> dspy.LM:
+    return _build_optimizer_lm("reflection", model)
 
-def _default_model(index: int) -> str:
-    return _llm_config.default_model(index)
+def _build_curator_lm(model: str | None = None) -> dspy.LM:
+    return _build_optimizer_lm("curator", model)
 
 def _build_role_lm(
-    model: Optional[str],
+    model: str | None,
     *,
     temperature: float,
     max_tokens=None,
-    timeout: Optional[float] = None,
-    num_retries: Optional[int] = None,
+    timeout: float | None = None,
+    num_retries: int | None = None,
 ):
     cfg = _llm_config.role_lm_config(
         model,
@@ -490,35 +458,25 @@ ACCEPTANCE_CONJUNCTS = (
     "invalid_rate",
 )
 
-def _resolve_min_improvement(value: Optional[float]) -> tuple[float, str]:
-    """The promotion margin and where it came from — caller, environment,
-    or the module default. Provenance is recorded on the run row so the
-    number is never just a signature default nobody can audit."""
+def _resolve(value, env_name: str, cast, default) -> tuple:
+    """Value + provenance (caller, environment, default), recorded on the run row."""
     if value is not None:
-        return float(value), "caller"
-    env = os.environ.get("OPTIMIZER_MIN_IMPROVEMENT")
+        return cast(value), "caller"
+    env = os.environ.get(env_name)
     if env:
-        return float(env), "env:OPTIMIZER_MIN_IMPROVEMENT"
-    return DEFAULT_MIN_IMPROVEMENT, "default"
+        return cast(env), f"env:{env_name}"
+    return default
 
-def _resolve_margin_evidence_floor(value: Optional[int]) -> tuple[Optional[int], str]:
-    if value is not None:
-        return int(value), "caller"
-    env = os.environ.get("OPTIMIZER_MARGIN_EVIDENCE_FLOOR")
-    if env:
-        return int(env), "env:OPTIMIZER_MARGIN_EVIDENCE_FLOOR"
-    return None, "unset"
+def _resolve_min_improvement(value: float | None) -> tuple[float, str]:
+    return _resolve(value, "OPTIMIZER_MIN_IMPROVEMENT", float,
+                    (DEFAULT_MIN_IMPROVEMENT, "default"))
+
+def _resolve_margin_evidence_floor(value: int | None) -> tuple[int | None, str]:
+    return _resolve(value, "OPTIMIZER_MARGIN_EVIDENCE_FLOOR", int, (None, "unset"))
 
 def margin_resolution_floor(min_improvement: float) -> int:
-    """Holdout examples needed for a margin of ``min_improvement`` to be a
-    real threshold.
-
-    One holdout example is worth 1/N of the score, so on a holdout of N
-    examples no improvement can land strictly between 0 and 1/N. A margin
-    finer than 1/N therefore fails nothing it would not also fail at 0 —
-    the fixed-threshold-without-a-null hazard. ceil(1/margin) is the
-    smallest holdout on which the configured margin bites.
-    """
+    """ceil(1/margin): the smallest holdout on which a margin of ``min_improvement`` can
+    fail anything (one example is worth 1/N)."""
     if min_improvement <= 0:
         return 0
     return math.ceil(1.0 / min_improvement)
@@ -528,17 +486,11 @@ def margin_policy(
     min_improvement: float,
     source: str,
     holdout_size: int,
-    evidence_floor: Optional[int] = None,
+    evidence_floor: int | None = None,
     evidence_floor_source: str = "unset",
 ) -> dict:
-    """The margin, its provenance, and the holdout resolution it needs.
-
-    ``effective_min_improvement`` is the larger of the configured margin
-    and one holdout example's worth of score: a run cannot buy resolution
-    it did not measure. ``binding`` names which of the two is doing the
-    work, so the run row says whether the threshold was a judgement call
-    or a measurement limit.
-    """
+    """``effective_min_improvement`` = max(configured margin, one holdout example);
+    ``binding`` names which one."""
     resolution_floor = margin_resolution_floor(min_improvement)
     holdout_resolution = 1.0 / holdout_size if holdout_size > 0 else float("inf")
     effective = max(min_improvement, holdout_resolution)
@@ -559,12 +511,8 @@ def margin_policy(
     }
 
 def _margin_verdict(improvement: float, policy: dict) -> tuple[bool, bool]:
-    """(margin conjunct holds, the evidence is thick enough to judge it).
-
-    An improvement that clears the configured margin but not one holdout
-    example's worth of score is not a small win — it is an unmeasurable
-    one, reported as insufficient-evidence rather than accepted.
-    """
+    """(margin conjunct holds, evidence thick enough): clearing the margin but not one
+    holdout example is insufficient-evidence."""
     holds = improvement >= policy["effective_min_improvement"]
     if holds:
         return True, True
@@ -578,7 +526,7 @@ def _margin_verdict(improvement: float, policy: dict) -> tuple[bool, bool]:
 class OptimizeResult:
     accepted: bool
     decision: str
-    candidate_version: Optional[int]
+    candidate_version: int | None
     total_examples: int
     trainset_size: int
     validation_size: int
@@ -589,9 +537,9 @@ class OptimizeResult:
     baseline: dict
     candidate: dict
     improvement: float
-    judge_model: Optional[str]
-    reflection_model: Optional[str]
-    curator_model: Optional[str]
+    judge_model: str | None
+    reflection_model: str | None
+    curator_model: str | None
     gepa: dict
     playbook_entries_added: int
     artifact_dir: str
@@ -625,7 +573,7 @@ def _paired_changes(baseline: EvaluationSummary, candidate: EvaluationSummary) -
 def _artifact_dir(prompt_name: str, seed: int) -> Path:
     safe_name = re.sub(r"[^a-zA-Z0-9_.-]+", "-", prompt_name).strip("-")
     run_name = f"{time.strftime('%Y%m%d-%H%M%S')}-{seed}-{uuid.uuid4().hex[:8]}"
-    path = DATA_HOME() / "optimizer" / safe_name / run_name
+    path = dbutil.data_home() / "optimizer" / safe_name / run_name
     path.mkdir(parents=True, exist_ok=False)
     return path
 
@@ -636,14 +584,11 @@ def _insufficient_evidence_result(
     *,
     reason: str,
     total_examples: int,
-    trainset_size: int,
-    validation_size: int,
-    holdout_size: int,
-    digest: str,
+    partitions: DatasetPartitions | None,
     seed: int,
     budget: str,
     prompt_name: str,
-    margin: Optional[dict] = None,
+    margin: dict | None = None,
 ) -> OptimizeResult:
     """Retain the production seed without spending any LM budget."""
     print(
@@ -656,10 +601,10 @@ def _insufficient_evidence_result(
         decision="insufficient-evidence",
         candidate_version=None,
         total_examples=total_examples,
-        trainset_size=trainset_size,
-        validation_size=validation_size,
-        holdout_size=holdout_size,
-        dataset_digest=digest,
+        trainset_size=len(partitions.train) if partitions else 0,
+        validation_size=len(partitions.validation) if partitions else 0,
+        holdout_size=len(partitions.holdout) if partitions else 0,
+        dataset_digest=partitions.digest if partitions else "",
         seed=seed,
         budget=budget,
         baseline={},
@@ -681,16 +626,16 @@ def _insufficient_evidence_result(
 def run(
     *,
     rubric: str = DEFAULT_RUBRIC,
-    auto: Optional[str] = None,
+    auto: str | None = None,
     max_metric_calls: int = 40,
     min_trainset: int = 7,
-    min_improvement: Optional[float] = None,
-    margin_evidence_floor: Optional[int] = None,
+    min_improvement: float | None = None,
+    margin_evidence_floor: int | None = None,
     prompt_name: str = "judge-instructions",
-    domain: Optional[str] = None,
-    model: Optional[str] = None,
-    reflection_model: Optional[str] = None,
-    curator_model: Optional[str] = None,
+    domain: str | None = None,
+    model: str | None = None,
+    reflection_model: str | None = None,
+    curator_model: str | None = None,
     seed: int = 0,
 ) -> OptimizeResult:
     min_improvement, margin_source = _resolve_min_improvement(min_improvement)
@@ -706,27 +651,31 @@ def run(
             f"have {len(examples)} on rubric {rubric!r}{scope}"
         )
     budget = f"auto:{auto}" if auto else f"metric_calls:{max_metric_calls}"
-    try:
-        partitions = partition_examples(examples, seed=seed)
-    except RuntimeError as exc:
+
+    def policy(holdout_size: int) -> dict:
+        return margin_policy(
+            min_improvement=min_improvement,
+            source=margin_source,
+            holdout_size=holdout_size,
+            evidence_floor=evidence_floor,
+            evidence_floor_source=evidence_floor_source,
+        )
+
+    def retain(reason: str, partitions=None) -> OptimizeResult:
         return _insufficient_evidence_result(
-            reason=str(exc),
+            reason=reason,
             total_examples=len(examples),
-            trainset_size=0,
-            validation_size=0,
-            holdout_size=0,
-            digest="",
+            partitions=partitions,
             seed=seed,
             budget=budget,
             prompt_name=prompt_name,
-            margin=margin_policy(
-                min_improvement=min_improvement,
-                source=margin_source,
-                holdout_size=0,
-                evidence_floor=evidence_floor,
-                evidence_floor_source=evidence_floor_source,
-            ),
+            margin=policy(len(partitions.holdout) if partitions else 0),
         )
+
+    try:
+        partitions = partition_examples(examples, seed=seed)
+    except RuntimeError as exc:
+        return retain(str(exc))
     print(
         "[optimize] split "
         f"train={len(partitions.train)} validation={len(partitions.validation)} "
@@ -738,13 +687,7 @@ def run(
 
     min_validation = _llm_config.optimizer_min_validation()
     min_holdout = _llm_config.optimizer_min_holdout()
-    margin = margin_policy(
-        min_improvement=min_improvement,
-        source=margin_source,
-        holdout_size=len(partitions.holdout),
-        evidence_floor=evidence_floor,
-        evidence_floor_source=evidence_floor_source,
-    )
+    margin = policy(len(partitions.holdout))
     print(
         f"[optimize] promotion margin {min_improvement} (source {margin_source}); "
         f"it bites from {margin['resolution_floor_examples']} holdout examples, "
@@ -753,38 +696,17 @@ def run(
         flush=True,
     )
     if len(partitions.validation) < min_validation or len(partitions.holdout) < min_holdout:
-        return _insufficient_evidence_result(
-            reason=(
-                f"validation={len(partitions.validation)} (min {min_validation}), "
-                f"holdout={len(partitions.holdout)} (min {min_holdout})"
-            ),
-            total_examples=len(examples),
-            trainset_size=len(partitions.train),
-            validation_size=len(partitions.validation),
-            holdout_size=len(partitions.holdout),
-            digest=partitions.digest,
-            seed=seed,
-            budget=budget,
-            prompt_name=prompt_name,
-            margin=margin,
+        return retain(
+            f"validation={len(partitions.validation)} (min {min_validation}), "
+            f"holdout={len(partitions.holdout)} (min {min_holdout})",
+            partitions,
         )
     if evidence_floor is not None and len(partitions.holdout) < evidence_floor:
-        return _insufficient_evidence_result(
-            reason=(
-                f"holdout={len(partitions.holdout)} is below the configured "
-                f"margin evidence floor {evidence_floor} "
-                f"({evidence_floor_source}) for min_improvement="
-                f"{min_improvement}"
-            ),
-            total_examples=len(examples),
-            trainset_size=len(partitions.train),
-            validation_size=len(partitions.validation),
-            holdout_size=len(partitions.holdout),
-            digest=partitions.digest,
-            seed=seed,
-            budget=budget,
-            prompt_name=prompt_name,
-            margin=margin,
+        return retain(
+            f"holdout={len(partitions.holdout)} is below the configured "
+            f"margin evidence floor {evidence_floor} "
+            f"({evidence_floor_source}) for min_improvement={min_improvement}",
+            partitions,
         )
 
     judge_lm = _build_lm(model=model)
@@ -1031,23 +953,10 @@ def main():
     parser.add_argument("--reflection-model", default=None)
     parser.add_argument("--curator-model", default=None)
     parser.add_argument("--run-id", type=int, default=None)
-    args = parser.parse_args()
-    kwargs = {
-        "rubric": args.rubric,
-        "auto": args.auto,
-        "max_metric_calls": args.max_metric_calls,
-        "min_trainset": args.min_trainset,
-        "min_improvement": args.min_improvement,
-        "margin_evidence_floor": args.margin_evidence_floor,
-        "prompt_name": args.prompt_name,
-        "domain": args.domain,
-        "model": args.model,
-        "reflection_model": args.reflection_model,
-        "curator_model": args.curator_model,
-        "seed": args.seed,
-    }
-    if args.run_id is not None:
-        run_with_persistence(run_id=args.run_id, **kwargs)
+    kwargs = vars(parser.parse_args())
+    run_id = kwargs.pop("run_id")
+    if run_id is not None:
+        run_with_persistence(run_id=run_id, **kwargs)
         return
     try:
         run(**kwargs)

@@ -1,21 +1,12 @@
-"""Pytest config for the release-workflow integration tests.
+"""Integration tests run OUTSIDE the main dev shell (no temporalio there):
 
-Runs OUTSIDE the main dev shell — temporalio is not installed there. Execute
-with the spike venv:
+    spikes/temporal-unity-release/.venv/bin/python -m pytest bin/release_workflow/tests_integration/ -q
 
-    spikes/temporal-unity-release/.venv/bin/python -m pytest \
-        bin/release_workflow/tests_integration/ -q
-
-Prefer temporalio's time-skipping test environment; fall back to a live
-`temporal server start-dev` on localhost:7233.
-
-SANDBOX PITFALL (macOS, this repo's agent sandbox): the time-skipping test
-server (GraalVM-native Java binary) aborts at startup with
-`CSunMiscSignal.create() failed. errno: 1 Operation not permitted`. When
-that happens we wrap a real dev server via WorkflowEnvironment.from_client()
-— timers then run in real time, so tests read `env.supports_time_skipping`
-and shrink timer durations accordingly. Either way the tests execute against
-a REAL Temporal server.
+Prefers temporalio's time-skipping environment; falls back to a live
+`temporal server start-dev` on localhost:7233 wrapped via
+WorkflowEnvironment.from_client() when the time-skipping server aborts with
+`CSunMiscSignal.create() failed. errno: 1 Operation not permitted` (macOS agent sandbox).
+Timers then run in real time, so tests read `env.supports_time_skipping` and shrink durations.
 """
 
 from __future__ import annotations
@@ -53,12 +44,7 @@ async def env():
 
 @pytest.fixture
 def data_home(tmp_path, monkeypatch) -> Path:
-    """Per-test DATA_TOURNAMENTS_HOME so projection assertions are isolated.
-
-    Activities run in-process (the test hosts the Worker), and
-    bin.workflow_runs reads the env var at call time — so a plain monkeypatch
-    is enough to redirect every projection write to this tmp dir.
-    """
+    """Per-test DATA_TOURNAMENTS_HOME; bin.workflow_runs reads it at call time, so a monkeypatch redirects every projection write."""
     home = tmp_path / "data-tournaments"
     home.mkdir()
     monkeypatch.setenv("DATA_TOURNAMENTS_HOME", str(home))

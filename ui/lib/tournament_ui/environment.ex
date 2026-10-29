@@ -1,30 +1,12 @@
 defmodule TournamentUi.Environment do
   @moduledoc """
-  Read-only Elixir adapter for the environment surfaces that had no Elixir
-  reader yet: rubrics (`eval_template`), the pipeline registry (`pipeline` +
-  `domain_pipeline`), and policies (`policy`).
-
-  ADR 0001 §2: Python owns the schema and all writes; Elixir reads only and
-  never executes DDL. Older fabric DBs may predate these tables entirely —
-  every reader distinguishes "table exists but is empty" (`{:ok, []}`) from
-  "not initialized in this data home" (`:unavailable`, covering both a
-  missing DB file and a missing table) so the UI can render an honest note
-  instead of a silent empty list.
-
-  SECURITY: `list_policies/0` surfaces policy NAMES, kind, scope, and
-  approver NAMES only. The raw `rule` JSON is parsed for those two keys and
-  then dropped — rule bodies are never returned, so secret values can never
-  reach a template.
+  Read-only adapter for rubrics (`eval_template`), pipelines (`pipeline` + `domain_pipeline`) and
+  policies (`policy`). Readers return `{:ok, []}` for an empty table and `:unavailable` for a
+  missing DB or table. SECURITY: `list_policies/0` returns names, kind, scope and approver NAMES
+  only; rule bodies are dropped so secret values never reach a template.
   """
 
-  alias Exqlite.Sqlite3
-
-  @doc """
-  All eval_template versions, ordered by name then version DESC. Each row
-  carries the wheel-v2 output_definition fields with the documented legacy
-  defaults (absent judgement_kind => "pair"; absent subjects =>
-  ["execution"]; see bin/judgement.py output_definition v2).
-  """
+  @doc "All eval_template versions (name, version DESC) with wheel-v2 fields and legacy defaults (kind `pair`, subjects `[\"execution\"]`)."
   def list_rubrics do
     sql = """
     SELECT name, version, output_definition, created_at
@@ -125,14 +107,12 @@ defmodule TournamentUi.Environment do
   def bindings_for_domains([]), do: []
 
   def bindings_for_domains(domain_names) when is_list(domain_names) do
-    placeholders = domain_names |> Enum.map(fn _ -> "?" end) |> Enum.join(", ")
-
     sql = """
     SELECT d.name, p.name, p.version, p.definition
     FROM domain_pipeline dp
     JOIN domain d ON d.id = dp.domain_id
     JOIN pipeline p ON p.id = dp.pipeline_id
-    WHERE d.name IN (#{placeholders})
+    WHERE d.name IN (#{TournamentUi.Db.placeholders(domain_names)})
     ORDER BY d.name ASC
     """
 
@@ -181,13 +161,10 @@ defmodule TournamentUi.Environment do
     end
   end
 
-  # Names only; anything malformed contributes nothing (never a dump).
   defp approver_names(approvers) when is_list(approvers),
     do: Enum.filter(approvers, &is_binary/1)
 
   defp approver_names(_), do: []
-
-  # ── private ────────────────────────────────────────────────────────────
 
   defp parse_json(s) when is_binary(s) do
     case Jason.decode(s) do
@@ -198,38 +175,5 @@ defmodule TournamentUi.Environment do
 
   defp parse_json(_), do: %{}
 
-  defp db_path do
-    home = System.get_env("DATA_TOURNAMENTS_HOME") || "/tmp/data-tournaments"
-    Path.join(home, "judgements.db")
-  end
-
-  # Catalog.query/2 shape: readonly open, busy_timeout; missing tables raise
-  # inside prepare, get caught, and callers translate to :unavailable.
-  defp query(sql, params) do
-    if not File.exists?(db_path()) do
-      {:error, :no_db}
-    else
-      {:ok, conn} = Sqlite3.open(db_path(), mode: :readonly)
-
-      try do
-        :ok = Sqlite3.execute(conn, "PRAGMA busy_timeout = 5000")
-        {:ok, stmt} = Sqlite3.prepare(conn, sql)
-        :ok = Sqlite3.bind(stmt, params)
-        rows = collect(conn, stmt, [])
-        Sqlite3.release(conn, stmt)
-        {:ok, Enum.reverse(rows)}
-      catch
-        kind, value -> {:error, {kind, value}}
-      after
-        Sqlite3.close(conn)
-      end
-    end
-  end
-
-  defp collect(conn, stmt, acc) do
-    case Sqlite3.step(conn, stmt) do
-      {:row, row} -> collect(conn, stmt, [row | acc])
-      :done -> acc
-    end
-  end
+  defp query(sql, params), do: TournamentUi.Db.query(sql, params)
 end

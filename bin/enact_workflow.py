@@ -1,26 +1,14 @@
 """Enact a Claude Code workflow run as a sweep campaign.
 
-A multi-agent review workflow (the find -> adversarially-verify shape) is
-structurally a sweep: finder agents produce candidate findings, verifier
-agents with the burden of refutation are lenses, one verification pass is
-a round, and the round's computed outcome is the convergence verdict.
-This module replays a finished workflow's on-disk record — the
-``journal.jsonl`` (per-agent results) plus the ``agent-*.jsonl``
-transcripts (per-agent prompts) under
-``~/.claude/projects/<proj>/<session>/subagents/workflows/<run>/`` —
-into the campaign ledger, so past agent runs become first-class sweep
-history: findings with frozen evidence, per-lens verdicts, a closed round
-with honest convergence.
+Replays ``journal.jsonl`` + ``agent-*.jsonl`` under
+``~/.claude/projects/<proj>/<session>/subagents/workflows/<run>/`` into the campaign
+ledger: finder results become findings with frozen evidence, verifier results lens
+verdicts, the pass one closed round. Classification by shape: a ``findings`` list is a
+finder; a prompt naming ``FINDING [Pn] <title>`` and ``Lens: <name>`` with a
+``verdict`` result is a verifier. CONFIRMED -> CONFIRM, REFUTED -> REFUTE; PLAUSIBLE is
+reported, not a verdict row.
 
-Classification is by shape, not by trust in labels: a result carrying a
-``findings`` list is a finder; an agent whose prompt names a
-``FINDING [Pn] <title>`` and a ``Lens: <name>`` and whose result carries
-a ``verdict`` is a verifier. Verdict mapping: CONFIRMED -> CONFIRM,
-REFUTED -> REFUTE; PLAUSIBLE votes are recorded in the report but not as
-verdict rows (an unsettled vote must not sway convergence).
-
-CLI:
-  enact_workflow.py --dir <workflow run dir> --project P --campaign NAME
+CLI: enact_workflow.py --dir <workflow run dir> --project P --campaign NAME
 """
 from __future__ import annotations
 
@@ -30,14 +18,14 @@ import json
 import re
 import sys
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from bin import campaigns, catalog  # noqa: E402
-from bin.landscape.evidence import EvidenceRef, SourceType, TrustTier  # noqa: E402
+from bin import campaign_intake, campaigns, catalog
+from bin.landscape.evidence import EvidenceRef, SourceType, TrustTier
 
 _FINDING_RE = re.compile(r"FINDING \[(P\d)[^\]]*\]\s+(.+)")
 _LENS_RE = re.compile(r"Lens: ([a-z-]+)")
@@ -111,9 +99,8 @@ def enact(
     campaign: str,
     kind: str = "bugsweep",
 ) -> dict[str, Any]:
-    """Replay a parsed run into a new campaign. Only findings that were
-    verified get lens verdicts; every finder result is frozen as evidence
-    on the findings it produced. Returns a summary dict."""
+    """Replay into a new campaign: verdicts only for verified findings, every finder result
+    frozen as evidence. Returns a summary dict."""
     run = parse_run(run_dir)
     verified_titles = {v["finding_title"] for v in run["verifiers"]}
     lens_names = sorted({v["lens"] for v in run["verifiers"]})
@@ -146,17 +133,10 @@ def enact(
         spec=spec,
     )
 
-    try:
-        src = catalog.get_source(project, f"workflow:{run['run']}")
-    except LookupError:
-        catalog.create_source(
-            project=project,
-            name=f"workflow:{run['run']}",
-            kind="workflow-journal",
-            locator=str(run_dir),
-            trust_tier=2,
-        )
-        src = catalog.get_source(project, f"workflow:{run['run']}")
+    src = campaign_intake._ensure_source(
+        project, f"workflow:{run['run']}", kind="workflow-journal", locator=str(run_dir),
+        trust_tier=2,
+    )
 
     title_meta: dict[str, dict] = {}
     evidence_of: dict[str, list[str]] = {}
@@ -222,7 +202,7 @@ def enact(
     }
 
 
-def main(argv: Optional[list[str]] = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="enact_workflow.py", description=__doc__.splitlines()[0])
     p.add_argument("--dir", required=True, help="workflow run directory (contains journal.jsonl)")
     p.add_argument("--project", required=True)

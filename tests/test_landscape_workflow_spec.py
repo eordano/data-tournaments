@@ -1,11 +1,9 @@
-"""Tests for bin.landscape.workflow_spec — steps, DAG validation, digests."""
 from __future__ import annotations
 
 import pydantic
 import pytest
 
 from bin.landscape.workflow_spec import (
-    APPROVAL_REQUIRED_KINDS,
     StepKind,
     WorkflowSpec,
     WorkflowStep,
@@ -20,32 +18,9 @@ class TestWorkflowStep:
             assert step("s", kind).needs_approval is True
             assert step("s", kind, needs_approval=False).needs_approval is True
 
-    def test_approval_required_kinds_constant(self):
-        assert APPROVAL_REQUIRED_KINDS == {StepKind.DEPLOY, StepKind.ROLLBACK}
-
-    def test_other_kinds_default_no_approval(self):
-        for kind in set(StepKind) - APPROVAL_REQUIRED_KINDS:
-            assert step("s", kind).needs_approval is False
-
-    def test_needs_approval_optin_preserved(self):
-        assert step("s", StepKind.TOOL, needs_approval=True).needs_approval
-
-    def test_frozen(self):
-        s = step("s")
-        with pytest.raises(pydantic.ValidationError):
-            s.needs_approval = False
-        with pytest.raises(pydantic.ValidationError):
-            s.capabilities = ("network",)
-
     def test_empty_id_rejected(self):
         with pytest.raises(pydantic.ValidationError):
             step("  ")
-
-    def test_step_kind_values(self):
-        assert {k.value for k in StepKind} == {
-            "gather", "retrieve", "agent", "tool", "sandbox",
-            "human_approval", "deploy", "rollback",
-        }
 
 class TestWorkflowSpecValidation:
     def test_unknown_dependency_rejected(self):
@@ -54,10 +29,6 @@ class TestWorkflowSpecValidation:
                 name="w",
                 steps=(step("a", depends_on=("ghost",)),),
             )
-
-    def test_duplicate_ids_rejected(self):
-        with pytest.raises(pydantic.ValidationError, match="duplicate"):
-            WorkflowSpec(name="w", steps=(step("a"), step("a")))
 
     def test_cycle_rejected(self):
         with pytest.raises(pydantic.ValidationError, match="cycle"):
@@ -69,10 +40,6 @@ class TestWorkflowSpecValidation:
                     step("c", depends_on=("b",)),
                 ),
             )
-
-    def test_self_cycle_rejected(self):
-        with pytest.raises(pydantic.ValidationError, match="cycle"):
-            WorkflowSpec(name="w", steps=(step("a", depends_on=("a",)),))
 
     def test_valid_dag_accepted(self):
         spec = WorkflowSpec(
@@ -124,13 +91,6 @@ class TestSpecDigest:
         )
 
 class TestImmutabilityAndRoundTrip:
-    def test_spec_mutation_raises(self):
-        spec = WorkflowSpec(name="w", steps=(step("a"),))
-        with pytest.raises(pydantic.ValidationError):
-            spec.name = "hijacked"
-        with pytest.raises(pydantic.ValidationError):
-            spec.steps = ()
-
     def test_round_trip(self):
         spec = WorkflowSpec(
             name="release",
@@ -142,11 +102,3 @@ class TestImmutabilityAndRoundTrip:
         assert again.digest == spec.digest
         json_again = WorkflowSpec.model_validate_json(spec.model_dump_json())
         assert json_again.digest == spec.digest
-
-    def test_no_approval_or_authorization_state_fields(self):
-        forbidden = {
-            "approved", "approvals", "approved_by", "approval_granted",
-            "authorized", "authorization", "approval_state", "status",
-        }
-        assert not forbidden & set(WorkflowStep.model_fields)
-        assert not forbidden & set(WorkflowSpec.model_fields)

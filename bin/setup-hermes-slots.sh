@@ -32,15 +32,8 @@ def block_for(name, config_path):
         f"      HERMES_HARNESS_CONFIG: {config_path}\n"
     )
 
-# Wipe any existing tournament-slot-* blocks (also clean up the legacy
-# python3-+-args shape from the pre-flake setup).
-text = re.sub(
-    r"^  tournament-slot-\d+:\n(?:    [^\n]*\n)+", "", text, flags=re.M,
-)
-# Also clean up the unsuffixed "tournament:" block (legacy).
-text = re.sub(
-    r"^  tournament:\n(?:    [^\n]*\n)+", "", text, flags=re.M,
-)
+# Wipe existing tournament-slot-* blocks and the legacy unsuffixed "tournament:" one.
+text = re.sub(r"^  tournament(-slot-\d+)?:\n(?:    [^\n]*\n)+", "", text, flags=re.M)
 
 new_blocks = "".join(
     block_for(f"tournament-slot-{i}", f"{home}/active-{i}.json")

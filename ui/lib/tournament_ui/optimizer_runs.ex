@@ -1,12 +1,5 @@
 defmodule TournamentUi.OptimizerRuns do
-  @moduledoc """
-  Read-only Elixir adapter over the Python-side `optimizer_run` table in the
-  central judgement-fabric DB.
-
-  The Python optimizer runner writes rows here (see bin/optimizer_runs.py);
-  the LiveView reads from here so it can show "still running", "done", logs,
-  and result candidate version after the user comes back later.
-  """
+  @moduledoc "Adapter over the `optimizer_run` table written by bin/optimizer_runs.py, so the LiveView can show status, logs and the result after coming back."
 
   alias Exqlite.Sqlite3
 
@@ -15,12 +8,7 @@ defmodule TournamentUi.OptimizerRuns do
     Path.join(home, "judgements.db")
   end
 
-  @doc """
-  Create a `running` row and return its id.
-
-  Mirrors `bin.optimizer_runs.start()` so the LiveView can create the
-  persistent record before spawning the script that updates it.
-  """
+  @doc "Create a `running` row (mirrors `bin.optimizer_runs.start()`) and return its id."
   def start(opts) do
     domain = Keyword.fetch!(opts, :domain)
     target = Keyword.fetch!(opts, :target)
@@ -44,24 +32,7 @@ defmodule TournamentUi.OptimizerRuns do
     end
   end
 
-  @doc """
-  Return all optimizer runs for a domain, newest first.
-
-  Each row is a map with atom keys:
-    %{
-      id: integer,
-      domain: string,
-      target: string,                 # "judge" | "generator"
-      status: string,                 # "running" | "done" | "error" | "canceled"
-      log: string,                    # accumulated stdout lines
-      result: map | nil,              # decoded JSON
-      rubric: string | nil,
-      prompt_name: string | nil,
-      exit_code: integer | nil,
-      started_at: string,
-      finished_at: string | nil
-    }
-  """
+  @doc "All runs for a domain, newest first: `%{id, domain, target, status, log, result, rubric, prompt_name, exit_code, started_at, finished_at}`."
   def list_for_domain(domain) when is_binary(domain) do
     sql =
       "SELECT id, domain, target, rubric, prompt_name, status, exit_code, " <>
@@ -74,13 +45,7 @@ defmodule TournamentUi.OptimizerRuns do
     end
   end
 
-  @doc """
-  Return the most recent optimizer run matching domain + target.
-
-  Returns `nil` if no run exists. Useful for the "Optimize judge" /
-  "Optimize generator" buttons which need to know the current state to
-  decide whether to render "Run now" or "Running… (last started 2 min ago)".
-  """
+  @doc "Most recent run for domain + target, or nil."
   def latest(opts) do
     domain = Keyword.fetch!(opts, :domain)
     target = Keyword.fetch!(opts, :target)
@@ -96,8 +61,6 @@ defmodule TournamentUi.OptimizerRuns do
       _ -> nil
     end
   end
-
-  # ── private ────────────────────────────────────────────────────────────
 
   defp row_to_map([
          id,

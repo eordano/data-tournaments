@@ -1,54 +1,32 @@
 #!/usr/bin/env python3
 """standings_view.py -- the points table, computed ONCE, in Python.
 
-There is exactly one implementation of Swiss scoring in this tree and it is
-:mod:`bin.swiss`. This module is the only thing that turns judgement-fabric
-score rows into a points table, and it publishes the answer as a materialised
-read model in the fabric DB (table ``standings_view``, one JSON document per
-scope) so a UI can paint the page with a single SELECT. Nothing downstream
-adds points, ranks items, or decides what a discard removes; a second
-implementation of any of that is a bug, not a convenience.
+:mod:`bin.swiss` is the only Swiss scoring; this module alone turns score rows into a
+points table and publishes it as a read model (table ``standings_view``, one JSON
+document per scope) for a single SELECT. Identity is the pair: rows showing the same
+two texts under the same rubric version fold to the latest one (``snapshot_pair`` +
+:func:`bin.swiss.pair_key`, as ``bin/judgement.py`` keys the queue). Discards are per
+side: the survivor shows zero matches played, like a bye, and the document says so.
+Unscored verdicts (retired vocabulary, ``skip``) are counted in ``unscored_verdicts``,
+never folded in as nil-point matches.
 
-Identity is the pair, not the match row. Two score rows that show the same two
-texts under the same rubric version are the SAME comparison however many
-tournament match rows produced them, so they are folded to the latest one
-before anything is scored -- ``bin/judgement.py`` keys the queue the same way
-(``snapshot_pair`` + :func:`bin.swiss.pair_key`), and this module reuses those
-functions rather than restating them.
-
-Discards are per side. ``discard-a`` ejects A and leaves B in the pool with
-NOTHING recorded about it, so the survivor is reported in the table with zero
-matches played rather than a loss -- the same treatment a bye gets. The
-document says so per item, because "0 played" and "played and lost" are
-different facts and a table that renders them identically lies.
-
-A verdict this engine does not score -- a retired vocabulary, or ``skip`` --
-is never quietly folded in as a nil-point played match. It is counted, named,
-and published in ``unscored_verdicts`` so the page can say out loud how many
-judgements are sitting outside the table and why.
-
-CLI:
-  standings_view.py refresh                      -- materialise every scope
-  standings_view.py show [--domain D] [--rater-type T]
-  standings_view.py scopes                       -- what is materialised
+CLI: standings_view.py refresh | show [--domain D] [--rater-type T] | scopes
 """
 from __future__ import annotations
 
-import argparse
 import json
-import os
 import sqlite3
 import sys
-from datetime import datetime, timezone
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Iterable, Optional
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from bin import swiss  # noqa: E402  (needs _REPO_ROOT on sys.path)
-from bin.judgement import snapshot_pair  # noqa: E402  (one snapshot rule)
+from bin import dbutil, swiss
+from bin.cliutil import subcommands
+from bin.judgement import snapshot_pair
 
 VIEW_TABLE = "standings_view"
 
@@ -126,20 +104,6 @@ ORDER BY s.created_at ASC, s.id ASC
 """
 
 
-def db_path() -> Path:
-    home = Path(os.environ.get("DATA_TOURNAMENTS_HOME", "/tmp/data-tournaments"))
-    return home / "judgements.db"
-
-
-def connect(path: Optional[str] = None) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(path or db_path()))
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout = 5000")
-    return conn
-
-
-def _now() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def ensure_view_table(conn: sqlite3.Connection) -> None:
@@ -147,25 +111,15 @@ def ensure_view_table(conn: sqlite3.Connection) -> None:
 
 
 def pair_rubrics(conn: sqlite3.Connection) -> list[tuple[str, int]]:
-    """Every pair-shaped rubric on disk, at its newest non-draft version.
-
-    Read from the fabric rather than from a list, so nothing has to be kept
-    in step by hand when a rubric is added, renamed, or revised. A template
-    with no ``judgement_kind`` predates the field and defaults to pair --
-    the same default :func:`bin.judgement.normalize_output_definition`
-    applies.
-    """
+    """Every pair rubric at its newest non-draft version, read from the fabric; a template
+    without ``judgement_kind`` defaults to pair like
+    :func:`bin.judgement.normalize_output_definition`."""
     return [(row["name"], row["version"]) for row in conn.execute(PAIR_RUBRIC_SQL)]
 
 
 def source_verdict_rows(conn: sqlite3.Connection) -> int:
-    """How many verdict score rows exist right now.
-
-    Stored beside every materialised document so a reader can tell a table
-    that is merely old from a table that is behind the corpus: score rows are
-    append-only, so a higher count means judgements landed after this
-    document was computed.
-    """
+    """Current verdict row count, stored with each document so a reader can tell old from
+    behind (score rows are append-only)."""
     row = conn.execute(SOURCE_VERDICT_ROWS_SQL).fetchone()
     return int(row["rows"] or 0)
 
@@ -188,7 +142,7 @@ def _parse_json(text) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def _payload_round(payload: dict) -> Optional[int]:
+def _payload_round(payload: dict) -> int | None:
     value = payload.get("round")
     if isinstance(value, bool):
         return None
@@ -212,28 +166,20 @@ def _card(payload: dict, card_key: str, ref_key: str) -> dict:
             "source_ref": card.get("source_ref") or card.get("ref"),
         }
     ref = payload.get(ref_key)
-    return {"title": ref if isinstance(ref, str) else None, "source_ref": ref
-            if isinstance(ref, str) else None}
+    ref = ref if isinstance(ref, str) else None
+    return {"title": ref, "source_ref": ref}
 
 
 def item_key(content: str) -> str:
-    """The id one judged text carries everywhere.
-
-    The SAME digest ``bin/judgement.py`` hashes into a pair key, so an item's
-    identity in the table and its identity in the queue cannot drift apart.
-    """
+    """The digest ``bin/judgement.py`` hashes into a pair key, so table and queue identity
+    cannot drift."""
     return swiss.content_digest(content)[:16]
 
 
 def _scoreable_rows(conn: sqlite3.Connection, *, rater_type: str,
                     domain: str) -> tuple[list[dict], dict[str, int], int]:
-    """Effective verdict rows for a scope, oldest first.
-
-    Returns ``(rows, unscored_verdicts, unpairable)``: the rows the engine can
-    score, a count per verdict the engine cannot score, and how many rows
-    carried no snapshot of the two texts (single-artifact judgements, byes)
-    and are therefore not a pairing at all.
-    """
+    """(rows, unscored_verdicts, unpairable): scoreable rows oldest first, counts per
+    unscoreable verdict, and rows with no pair snapshot (single-artifact, byes)."""
     superseded = _superseded_rating_ids(conn)
     scored = swiss.known_verdicts()
     rows: list[dict] = []
@@ -275,13 +221,7 @@ def _scoreable_rows(conn: sqlite3.Connection, *, rater_type: str,
 
 
 def _fold_to_pairs(rows: Iterable[dict], rubric: str) -> list[dict]:
-    """One row per pair key, the latest verdict winning.
-
-    The design makes the pair the unit: two match rows that put the same two
-    texts in front of a judge under the same rubric version are one
-    comparison, and counting both would score an item twice for a single
-    decision.
-    """
+    """One row per pair key, latest verdict wins; counting both would score an item twice."""
     latest: dict[str, dict] = {}
     for row in rows:
         key = swiss.pair_key(row["content_a"], row["content_b"], rubric,
@@ -305,7 +245,6 @@ def _table_for(rubric: str, current_version: int, rows: list[dict]) -> dict:
             pair_ids.append(item.id)
         sides.append((row, pair_ids[0], pair_ids[1]))
 
-    highest_round = None
     for row, item_a, item_b in sides:
         swiss.record(
             pool,
@@ -316,9 +255,10 @@ def _table_for(rubric: str, current_version: int, rows: list[dict]) -> dict:
             rubric_id=rubric,
             rubric_version=row["rubric_version"],
         )
-        if row["round"] is not None:
-            highest_round = row["round"] if highest_round is None else max(
-                highest_round, row["round"])
+    highest_round = max(
+        (row["round"] for row, _a, _b in sides if row["round"] is not None),
+        default=None,
+    )
 
     live = swiss.live_results(pool)
     entries = [_entry(standing, display) for standing in swiss.standings(pool)]
@@ -344,13 +284,7 @@ def _entry(standing: swiss.Standing, display: dict[str, dict]) -> dict:
         "title": card.get("title") or standing.item_id,
         "source_ref": card.get("source_ref"),
         "pool": card.get("pool"),
-        "rank": standing.rank,
-        "points": standing.points,
-        "played": standing.played,
-        "wins": standing.wins,
-        "draws": standing.draws,
-        "losses": standing.losses,
-        "byes": standing.byes,
+        **{k: v for k, v in vars(standing).items() if k != "item_id"},
         "lost_honestly": standing.points == 0 and standing.played > 0,
         "awaiting_first_result": standing.played == 0,
         "top_group": False,
@@ -404,22 +338,18 @@ def build_document(conn: sqlite3.Connection, *, rater_type: str,
     }
 
 
-def materialise(conn: Optional[sqlite3.Connection] = None) -> list[dict]:
-    """Recompute and store every scope. Returns one summary per scope written.
-
-    Scopes whose domain no longer exists are dropped rather than left to age:
-    the view is derived, and a table for a deleted domain is not history, it
-    is a stale answer to a question nobody can ask.
-    """
+def materialise(conn: sqlite3.Connection | None = None) -> list[dict]:
+    """Recompute and store every scope, dropping scopes whose domain no longer exists;
+    returns one summary per scope."""
     if conn is None:
-        with connect() as own:
+        with dbutil.connect() as own:
             return materialise(own)
     ensure_view_table(conn)
     domains = [EVERY_DOMAIN] + [
         row["name"] for row in conn.execute("SELECT name FROM domain ORDER BY name")
     ]
     rows_now = source_verdict_rows(conn)
-    computed_at = _now()
+    computed_at = dbutil.now_sql()
     written: list[dict] = []
     for rater_type in RATER_SCOPES:
         for domain in domains:
@@ -453,7 +383,7 @@ def materialise(conn: Optional[sqlite3.Connection] = None) -> list[dict]:
 
 
 def read_document(conn: sqlite3.Connection, *, rater_type: str = HUMAN,
-                  domain: str = EVERY_DOMAIN) -> Optional[dict]:
+                  domain: str = EVERY_DOMAIN) -> dict | None:
     try:
         row = conn.execute(
             f"SELECT document FROM {VIEW_TABLE} WHERE rater_type=? AND domain=?",
@@ -465,7 +395,7 @@ def read_document(conn: sqlite3.Connection, *, rater_type: str = HUMAN,
 
 
 def _cmd_refresh(args) -> int:
-    with connect() as conn:
+    with dbutil.connect() as conn:
         written = materialise(conn)
     if args.json:
         print(json.dumps(written, indent=2))
@@ -480,7 +410,7 @@ def _cmd_refresh(args) -> int:
 
 
 def _cmd_show(args) -> int:
-    with connect() as conn:
+    with dbutil.connect() as conn:
         document = read_document(conn, rater_type=args.rater_type,
                                  domain=args.domain)
     if document is None:
@@ -495,7 +425,7 @@ def _cmd_show(args) -> int:
 
 
 def _cmd_scopes(args) -> int:
-    with connect() as conn:
+    with dbutil.connect() as conn:
         try:
             rows = conn.execute(
                 f"SELECT rater_type, domain, computed_at, source_verdict_rows "
@@ -514,23 +444,14 @@ def _cmd_scopes(args) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    sub = parser.add_subparsers(dest="cmd", required=True)
-
-    refresh = sub.add_parser("refresh", help="recompute and store every scope")
-    refresh.add_argument("--json", action="store_true")
-    refresh.set_defaults(func=_cmd_refresh)
-
-    show = sub.add_parser("show", help="print one materialised document")
-    show.add_argument("--domain", default=EVERY_DOMAIN)
-    show.add_argument("--rater-type", dest="rater_type", default=HUMAN)
-    show.set_defaults(func=_cmd_show)
-
-    scopes = sub.add_parser("scopes", help="what is materialised, and how stale")
-    scopes.set_defaults(func=_cmd_scopes)
-
-    args = parser.parse_args()
-    return args.func(args)
+    args = subcommands(__doc__.splitlines()[0], [
+        ("refresh", [("--json", {"action": "store_true"})], "recompute and store every scope"),
+        ("show", [("--domain", {"default": EVERY_DOMAIN}),
+                  ("--rater-type", {"dest": "rater_type", "default": HUMAN})],
+         "print one materialised document"),
+        ("scopes", (), "what is materialised, and how stale"),
+    ]).parse_args()
+    return {"refresh": _cmd_refresh, "show": _cmd_show, "scopes": _cmd_scopes}[args.cmd](args)
 
 
 if __name__ == "__main__":

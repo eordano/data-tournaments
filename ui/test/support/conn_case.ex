@@ -19,19 +19,46 @@ defmodule TournamentUiWeb.ConnCase do
 
   using do
     quote do
-      # The default endpoint for testing
       @endpoint TournamentUiWeb.Endpoint
 
       use TournamentUiWeb, :verified_routes
 
-      # Import conveniences for testing with connections
       import Plug.Conn
       import Phoenix.ConnTest
       import TournamentUiWeb.ConnCase
     end
   end
 
-  setup _tags do
-    {:ok, conn: Phoenix.ConnTest.build_conn()}
+  setup tags do
+    conn = Phoenix.ConnTest.build_conn()
+
+    if tags[:unauthenticated] do
+      {:ok, conn: conn}
+    else
+      {:ok, conn: log_in_test_user(conn)}
+    end
+  end
+
+  def log_in_test_user(conn, actor \\ "test-user", expires_at \\ nil) do
+    oidc = Application.fetch_env!(:tournament_ui, :oidc)
+    issuer = Keyword.fetch!(oidc, :issuer)
+    now = System.system_time(:second)
+
+    {:ok, scope} =
+      TournamentUi.Accounts.Scope.from_verified_claims(
+        %{
+          "iss" => issuer,
+          "sub" => "test:#{actor}",
+          "aud" => Keyword.fetch!(oidc, :client_id),
+          "iat" => now,
+          "exp" => expires_at || now + 3_600,
+          "name" => actor
+        },
+        now
+      )
+
+    Plug.Test.init_test_session(conn,
+      oidc_principal: TournamentUi.Accounts.Scope.to_session(scope)
+    )
   end
 end

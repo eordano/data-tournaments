@@ -1,19 +1,13 @@
-"""Worker: hosts UnityReleaseWorkflow + stub activities.
-
-Run against a dev server:
-    nix run nixpkgs#temporal-cli -- server start-dev   # terminal 1
-    .venv/bin/python worker.py                          # terminal 2
-"""
+"""Worker hosting UnityReleaseWorkflow + stub activities. Dev: `nix run nixpkgs#temporal-cli -- server start-dev`, then `.venv/bin/python worker.py`."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
 
+import activities
 from temporalio.client import Client
 from temporalio.worker import Worker
-
-import activities
 from workflow import UnityReleaseWorkflow
 
 TASK_QUEUE = "unity-release"

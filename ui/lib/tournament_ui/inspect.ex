@@ -1,21 +1,5 @@
 defmodule TournamentUi.Inspect do
-  @moduledoc """
-  Read-only adapter that exposes the SQLite fabric tables to /inspect.
-
-  Each entity returns a list of maps with stringly-named columns so the
-  LiveView can iterate generically. Filters supported per-entity:
-    * domains   — none
-    * pending   — domain_name (optional), status (optional), run (tournament_db_path)
-    * scores    — domain_name (optional), rater_type (optional)
-    * prompts   — handled by TournamentUi.LangfusePrompts (not here)
-  """
-
-  alias Exqlite.Sqlite3
-
-  defp db_path do
-    home = System.get_env("DATA_TOURNAMENTS_HOME") || "/tmp/data-tournaments"
-    Path.join(home, "judgements.db")
-  end
+  @moduledoc "Read-only adapter for /inspect: stringly-keyed rows per entity; filters — pending: domain_name/status/run, scores: domain_name/rater_type."
 
   @doc "Counts of rows in each entity, used for the header chips."
   def counts do
@@ -244,30 +228,5 @@ defmodule TournamentUi.Inspect do
     end
   end
 
-  defp query(sql, params) do
-    if not File.exists?(db_path()) do
-      {:error, :no_db}
-    else
-      {:ok, conn} = Sqlite3.open(db_path(), mode: :readonly)
-
-      try do
-        {:ok, stmt} = Sqlite3.prepare(conn, sql)
-        :ok = Sqlite3.bind(stmt, params)
-        rows = collect(conn, stmt, [])
-        Sqlite3.release(conn, stmt)
-        {:ok, Enum.reverse(rows)}
-      catch
-        kind, value -> {:error, {kind, value}}
-      after
-        Sqlite3.close(conn)
-      end
-    end
-  end
-
-  defp collect(conn, stmt, acc) do
-    case Sqlite3.step(conn, stmt) do
-      {:row, row} -> collect(conn, stmt, [row | acc])
-      :done -> acc
-    end
-  end
+  defp query(sql, params), do: TournamentUi.Db.query(sql, params, busy_timeout: false)
 end

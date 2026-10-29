@@ -87,7 +87,7 @@ buy nothing that would swallow the domain model.
 - Real build/canary/promote remain documented stubs pending Unity Cloud
   credentials (activities.py states each integration point)
 
-**STATUS: COMPLETE at dry-run level (2026-08-17).** Credential/hardware-
+STATUS: COMPLETE at dry-run level (2026-08-17). Credential/hardware-
 gated remainder tracked in docs/runbook.md §Credential-gated.
 
 ## Invariants (non-negotiable, from research)

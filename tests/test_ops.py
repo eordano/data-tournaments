@@ -1,4 +1,3 @@
-"""Tests for bin/ops.py — backup/restore, CAS integrity, GC dry-run (wave 7)."""
 from __future__ import annotations
 
 import hashlib
@@ -10,10 +9,10 @@ from pathlib import Path
 
 import pytest
 
-from tests.conftest import git_bin_dir
-
 from bin import catalog, ops
 from bin.landscape import EvidenceRef, SourceType, TrustTier
+from tests.conftest import git_bin_dir
+
 
 @pytest.fixture
 def seeded_home(tmp_data_home):
@@ -21,26 +20,24 @@ def seeded_home(tmp_data_home):
     catalog.init()
     catalog.create_project(name="p1")
     catalog.create_source(project="p1", name="s", kind="docs", locator="doc://")
-    src = catalog.get_source("p1", "s")
-
-    small = EvidenceRef(
-        source_type=SourceType.DOC,
-        canonical_uri="doc://small",
-        trust_tier=TrustTier.TIER2_INTERNAL,
-        excerpt="small body",
-        why_selected="test",
-    )
-    catalog.insert_evidence_ref(small, source_id=src["id"])
-
-    big = EvidenceRef(
-        source_type=SourceType.DOC,
-        canonical_uri="doc://big",
-        trust_tier=TrustTier.TIER2_INTERNAL,
-        excerpt="x" * 4000,
-        why_selected="test",
-    )
-    catalog.insert_evidence_ref(big, source_id=src["id"])
+    sid = catalog.get_source("p1", "s")["id"]
+    for uri, excerpt in (("doc://small", "small body"), ("doc://big", "x" * 4000)):
+        ref = EvidenceRef(
+            source_type=SourceType.DOC,
+            canonical_uri=uri,
+            trust_tier=TrustTier.TIER2_INTERNAL,
+            excerpt=excerpt,
+            why_selected="test",
+        )
+        catalog.insert_evidence_ref(ref, source_id=sid)
     return tmp_data_home
+
+def _cas_victim(home):
+    victims = [p for p in (home / "cas" / "sha256").rglob("*") if p.is_file()]
+    if not victims:
+        pytest.skip("no CAS-stored bodies in this seed (all inline)")
+    victims[0].chmod(0o644)
+    return victims[0]
 
 def test_backup_creates_archive_with_manifest(seeded_home, tmp_path):
     archive = ops.backup(tmp_path / "backups")
@@ -92,25 +89,13 @@ def test_cas_verify_clean_state_ok(seeded_home):
     assert report["problems"] == []
 
 def test_cas_verify_detects_missing_cas_file(seeded_home):
-    home = seeded_home
-    cas_root = home / "cas" / "sha256"
-    victims = [p for p in cas_root.rglob("*") if p.is_file()]
-    if not victims:
-        pytest.skip("no CAS-stored bodies in this seed (all inline)")
-    victims[0].chmod(0o644)
-    victims[0].unlink()
+    _cas_victim(seeded_home).unlink()
     report = ops.cas_verify()
     assert report["ok"] is False
     assert any("CAS file missing" in p for p in report["problems"])
 
 def test_cas_verify_detects_content_tamper(seeded_home):
-    home = seeded_home
-    cas_root = home / "cas" / "sha256"
-    victims = [p for p in cas_root.rglob("*") if p.is_file()]
-    if not victims:
-        pytest.skip("no CAS-stored bodies in this seed (all inline)")
-    victims[0].chmod(0o644)
-    victims[0].write_text("tampered content")
+    _cas_victim(seeded_home).write_text("tampered content")
     report = ops.cas_verify()
     assert report["ok"] is False
     assert any("hash mismatch" in p for p in report["problems"])
@@ -130,23 +115,19 @@ def test_gc_dry_run_reports_orphans_never_deletes(seeded_home):
     assert "deferred" in report["note"]
 
 def test_cli_backup_and_verify(seeded_home, tmp_path):
-    env_home = str(seeded_home)
-    r = subprocess.run(
-        [sys.executable, "bin/ops.py", "backup", "--dest", str(tmp_path / "b")],
-        capture_output=True, text=True,
-        env={"PATH": git_bin_dir(), "DATA_TOURNAMENTS_HOME": env_home,
-             "PYTHONPATH": str(Path.cwd())},
-        cwd=str(Path.cwd()),
-    )
+    def run(*args):
+        return subprocess.run(
+            [sys.executable, "bin/ops.py", *args],
+            capture_output=True, text=True,
+            env={"PATH": git_bin_dir(), "DATA_TOURNAMENTS_HOME": str(seeded_home),
+                 "PYTHONPATH": str(Path.cwd())},
+            cwd=str(Path.cwd()),
+        )
+
+    r = run("backup", "--dest", str(tmp_path / "b"))
     assert r.returncode == 0, r.stderr
     assert "backup written" in r.stdout
 
-    r2 = subprocess.run(
-        [sys.executable, "bin/ops.py", "cas-verify"],
-        capture_output=True, text=True,
-        env={"PATH": git_bin_dir(), "DATA_TOURNAMENTS_HOME": env_home,
-             "PYTHONPATH": str(Path.cwd())},
-        cwd=str(Path.cwd()),
-    )
+    r2 = run("cas-verify")
     assert r2.returncode == 0, r2.stderr
     assert json.loads(r2.stdout)["ok"] is True

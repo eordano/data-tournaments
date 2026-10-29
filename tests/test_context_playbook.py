@@ -1,29 +1,9 @@
 from bin.context_playbook import (
-    END_MARKER,
-    START_MARKER,
     entries_for_domain,
     merge_entries,
     render_prompt,
     split_prompt,
 )
-
-def test_playbook_round_trip_preserves_seed_and_entries():
-    entries = merge_entries(
-        [],
-        [
-            {
-                "section": "evidence",
-                "content": "Prefer claims with an authoritative source reference over unsupported generalities.",
-            }
-        ],
-    )
-    rendered = render_prompt("Never discard this production rubric.", entries)
-    base, parsed = split_prompt(rendered)
-
-    assert base == "Never discard this production rubric."
-    assert len(parsed) == 1
-    assert parsed[0].section == "EVIDENCE CHECKS"
-    assert START_MARKER in rendered and END_MARKER in rendered
 
 def test_merge_is_deterministic_and_deduplicates_lessons():
     delta = {

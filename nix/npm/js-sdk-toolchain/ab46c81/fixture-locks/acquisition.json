@@ -1,0 +1,81 @@
+{
+  "complete": true,
+  "node": "24.21.0",
+  "npm": "11.19.0",
+  "flows": [
+    {
+      "id": "dcl-test-lib-integration",
+      "manifest": "test/build-ecs/fixtures/dcl-test-lib-integration/package.json",
+      "manifest_sha256": "344d65ffcb480b192bd76d9577ad0b2d768906039c862fd739619a07b1543fcc",
+      "lock_sha256": "14c3c9d07552eba271696be3ad3d9b0be2e44da49f5db8c42140e19d85b861f9"
+    },
+    {
+      "id": "ecs7-composite",
+      "manifest": "test/build-ecs/fixtures/ecs7-composite/package.json",
+      "manifest_sha256": "8195fbbc2757aa5670b836d0685721911e99ebcf464051511333437c5045ef62",
+      "lock_sha256": "56aabe03326fb1dc1b351a3269f329da8fd5689a9a1bfaf558ba937579ef54a4"
+    },
+    {
+      "id": "ecs7-scene",
+      "manifest": "test/build-ecs/fixtures/ecs7-scene/package.json",
+      "manifest_sha256": "5a5b52362c362f9f776d5fc35498c3a7843d8b57758ea0c75efced3bfcf5c566",
+      "lock_sha256": "407d344d6ab7610681fa16789a76e74be22bd559936368e8e678a4c3ed46a067"
+    },
+    {
+      "id": "ecs7-ui-ethereum",
+      "manifest": "test/build-ecs/fixtures/ecs7-ui-ethereum/package.json",
+      "manifest_sha256": "fd7828c1dcbb878c34b402747c54701c8a5cc27bf03fbd089c71e91cf952562e",
+      "lock_sha256": "e934ef0bfeaf678e57fd0a5ab3a7425140ae859cde1a7155f6bf5b2cc5417d1d"
+    },
+    {
+      "id": "sdk7-humming-birds-sync",
+      "manifest": "test/build-ecs/fixtures/sdk7-humming-birds-sync/package.json",
+      "manifest_sha256": "c6b1792d2637b30f4065f8083ef5c13e52c4b006a7414dc99aaaa0b83e5f03bb",
+      "lock_sha256": "8bad335f7705be4a67461a3ac36d4b0150df28cefa698d833beb86067dd550e7"
+    },
+    {
+      "id": "sdk7-smart-wearable",
+      "manifest": "test/build-ecs/fixtures/sdk7-smart-wearable/package.json",
+      "manifest_sha256": "5a5b52362c362f9f776d5fc35498c3a7843d8b57758ea0c75efced3bfcf5c566",
+      "lock_sha256": "407d344d6ab7610681fa16789a76e74be22bd559936368e8e678a4c3ed46a067"
+    },
+    {
+      "id": "side-effect-free-build",
+      "manifest": "test/build-ecs/fixtures/side-effect-free-build/package.json",
+      "manifest_sha256": "1228a06bc85470c483b1c1862e9ebdee93b7b7959557d86a075ad61cd7545dc7",
+      "lock_sha256": "1473568520f441e1ed58ac0ae6957d5c893d707180593f11b7a04bbdcd0b6510"
+    },
+    {
+      "id": "simple-scene",
+      "manifest": "test/build-ecs/fixtures/simple-scene/package.json",
+      "manifest_sha256": "f7526765b3357101eaaac89eace4065e1ebe123b287d5fd1c78eeff582a7f497",
+      "lock_sha256": "1473568520f441e1ed58ac0ae6957d5c893d707180593f11b7a04bbdcd0b6510"
+    },
+    {
+      "id": "simple-scene-with-bundled",
+      "manifest": "test/build-ecs/fixtures/simple-scene-with-bundled/package.json",
+      "manifest_sha256": "f8741687ac6241a875f5007d861934ebd9ab2507fef4b3a737060e4e11f2c15b",
+      "lock_sha256": "85145f6a67cf57a95cc0dc6a9a94f5ce8afd60cb3d4948740dbfe25003b33ffc"
+    },
+    {
+      "id": "simple-scene-with-library",
+      "manifest": "test/build-ecs/fixtures/simple-scene-with-library/package.json",
+      "manifest_sha256": "f8741687ac6241a875f5007d861934ebd9ab2507fef4b3a737060e4e11f2c15b",
+      "lock_sha256": "85145f6a67cf57a95cc0dc6a9a94f5ce8afd60cb3d4948740dbfe25003b33ffc"
+    },
+    {
+      "id": "snapshots",
+      "manifest": "test/snapshots/package.json",
+      "manifest_sha256": "64acdfcb771b7070afcab7dec3939bf84cd3663e5b3109a94f2e2ecc49dcb23b",
+      "lock_sha256": "23f98fc5faaa8469a4c0ce5a1266db4c02ae14d0396b955c6ea2cec6939694cd"
+    }
+  ],
+  "source_revision": "ab46c8191eddd44d23a8e01bdf5fc7d7b7141986",
+  "registry_origin": "https://registry.npmjs.org",
+  "lifecycle_scripts": false,
+  "cache_audited": true,
+  "offline_installs_verified": true,
+  "nix_integrated": true,
+  "source_inventory_audited": true,
+  "combined_registry_versions": 384
+}

@@ -32,13 +32,7 @@ defmodule TournamentUi.Runner do
     end)
   end
 
-  @doc """
-  Returns `:done`, `:running`, `:failed`, `:pending`, or `:unknown`.
-  - `:done`    — DB exists, max round has single match with a conclusion
-  - `:running` — log file was touched in the last 60s
-  - `:failed`  — log contains "aborting" or a failed run marker, no final
-  - `:pending` — config exists, no DB, no recent log, no log
-  """
+  @doc "`:done` (final match concluded), `:running` (log touched within 60s), `:failed` (log has `aborting`/failure marker), `:pending` (config only), or `:unknown`."
   def status(%{json: %{"db_path" => db_path, "name" => name}}) do
     cond do
       done?(db_path) -> :done

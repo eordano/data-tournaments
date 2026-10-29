@@ -1,12 +1,5 @@
-"""Typed context contracts for the project-landscape platform (plan phase 0b).
-
-Pure data contracts: no network, no persistence, no LM coupling. Everything
-here is frozen (immutable) and content-addressed — identical content yields
-identical digests regardless of construction order.
-
-Import direction rule: ``bin.landscape`` may import from ``bin.workorder``
-(RepoSnapshot, WorkOrderLink), never the other way around.
-"""
+"""Typed, frozen, content-addressed context contracts (no network, persistence, or LM).
+``bin.landscape`` may import ``bin.workorder``, never the reverse."""
 from bin.landscape.canonical import canonical_json, content_digest
 from bin.landscape.evidence import (
     MAX_EXCERPT_CHARS,
@@ -26,11 +19,11 @@ from bin.landscape.workflow_spec import (
 
 __all__ = [
     "APPROVAL_REQUIRED_KINDS",
+    "MAX_EXCERPT_CHARS",
     "BrowsableLink",
     "ContextPack",
     "EvidenceRef",
     "LandscapeSnapshot",
-    "MAX_EXCERPT_CHARS",
     "Role",
     "SourceType",
     "StepKind",

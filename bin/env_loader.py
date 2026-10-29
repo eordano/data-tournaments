@@ -1,22 +1,15 @@
-"""Repo .env loader shared by every CLI entry point.
-
-Walks up from this file looking for `.env`, then parses KEY=value lines into
-os.environ WITHOUT overriding values already present in the real environment.
-No shell expansion; `export ` prefixes are tolerated. Maps LANGFUSE_BASE_URL
-to LANGFUSE_HOST (the SDK reads HOST).
-
-Phoenix shell-outs (generate_cards, domain_builder_cli, optimize) inherit only
-the server's environment, so each CLI must call load_dotenv() explicitly at
-its entry point — otherwise LM calls silently fall back to the keyless
-default endpoint and fail with opaque AuthenticationErrors.
-"""
+"""Repo .env loader: walks up from this file for `.env`, sets KEY=value into os.environ
+without overriding existing values (no shell expansion, `export ` tolerated), maps
+LANGFUSE_BASE_URL to LANGFUSE_HOST. Phoenix shell-outs inherit only the server env, so
+every CLI calls load_dotenv() at entry or LM calls fail with opaque
+AuthenticationErrors."""
 from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Optional
 
-def find_dotenv(start: Optional[Path] = None) -> Optional[Path]:
+
+def find_dotenv(start: Path | None = None) -> Path | None:
     here = (start or Path(__file__).resolve().parent)
     for d in (here, *here.parents):
         candidate = d / ".env"
@@ -26,7 +19,7 @@ def find_dotenv(start: Optional[Path] = None) -> Optional[Path]:
             return None
     return None
 
-def load_dotenv(start: Optional[Path] = None) -> None:
+def load_dotenv(start: Path | None = None) -> None:
     path = find_dotenv(start)
     if path is None:
         return
@@ -35,8 +28,7 @@ def load_dotenv(start: Optional[Path] = None) -> None:
             line = raw.strip()
             if not line or line.startswith("#"):
                 continue
-            if line.startswith("export "):
-                line = line[len("export "):]
+            line = line.removeprefix("export ")
             if "=" not in line:
                 continue
             key, _, value = line.partition("=")

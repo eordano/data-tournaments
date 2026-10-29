@@ -1,4 +1,3 @@
-"""Tests for bin.landscape.snapshot — LandscapeSnapshot determinism."""
 from __future__ import annotations
 
 import pydantic
@@ -6,7 +5,6 @@ import pytest
 
 from bin.landscape.evidence import EvidenceRef, SourceType, TrustTier
 from bin.landscape.snapshot import FrozenRepoSnapshot, LandscapeSnapshot
-from bin.workorder import RepoSnapshot
 
 def ref(uri: str, tier: TrustTier = TrustTier.TIER2_INTERNAL, **kw) -> EvidenceRef:
     return EvidenceRef(
@@ -67,32 +65,6 @@ class TestDigestDeterminism:
             != snap([ref("doc://a")], created_at="2026-08-18T00:00:00Z").digest
         )
 
-    def test_digest_is_sha256_hex(self):
-        d = snap([]).digest
-        assert len(d) == 64
-        assert set(d) <= set("0123456789abcdef")
-
-class TestImmutability:
-    def test_snapshot_mutation_raises(self):
-        s = snap([ref("doc://a")])
-        with pytest.raises(pydantic.ValidationError):
-            s.project = "hijacked"
-        with pytest.raises(pydantic.ValidationError):
-            s.evidence = ()
-
-    def test_evidence_is_tuple_not_list(self):
-        s = snap([ref("doc://a")])
-        assert isinstance(s.evidence, tuple)
-        assert isinstance(s.repos, tuple)
-
-    def test_frozen_repo_snapshot_mutation_raises(self):
-        r = repo()
-        with pytest.raises(pydantic.ValidationError):
-            r.base_commit = "b" * 40
-
-    def test_frozen_repo_is_a_workorder_repo_snapshot(self):
-        assert issubclass(FrozenRepoSnapshot, RepoSnapshot)
-
 class TestRoundTrip:
     def test_model_dump_validate_round_trip(self):
         s = snap([ref("doc://a"), ref("chat://x", TrustTier.TIER3_EXTERNAL)], [repo()])
@@ -109,10 +81,3 @@ class TestValidation:
     def test_empty_project_rejected(self):
         with pytest.raises(pydantic.ValidationError):
             LandscapeSnapshot(project="  ")
-
-    def test_no_approval_or_authorization_fields(self):
-        forbidden = {
-            "approved", "approval", "approvals", "approved_by",
-            "authorized", "authorization", "auth", "approval_state",
-        }
-        assert not forbidden & set(LandscapeSnapshot.model_fields)

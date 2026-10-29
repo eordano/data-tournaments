@@ -1,37 +1,15 @@
-"""UnityReleaseWorkflow — durable release pipeline for unity-explorer.
+"""Durable release workflow with explicit simulation and receipt-gated production.
 
-Promoted from spikes/temporal-unity-release/workflow.py with projection
-recording added (ADR 0001 §4 step 6).
-
-Stages:
-    record_started (projection stage 0)
-    -> assemble_context -> generate_workorders -> judging_gate
-    -> WAIT for human approval Signal (durable timer timeout, default 24h)
-    -> sandbox_preflight -> build -> canary
-    -> monitor_window (durable timer) -> promote
-Reject / timeout / gate-failure path -> rollback -> terminal "rolled_back".
-
-Determinism rules honored: no I/O, no datetime.now(), no random in the
-workflow body — only Temporal primitives (execute_activity, wait_condition,
-timers). ALL projection writes go through activities (record_started /
-record_stage / set_run_status in activities.py); this module never imports
-bin.workflow_runs.
-
-workflow_id convention: release:<repo>:<commit> (models.workflow_id_for) —
-duplicate starts of the same release are rejected by the server
-(idempotence) and the id itself is provenance.
-
-Terminal projection statuses set here via the set_run_status activity:
-    promoted   -> "done"
-    rolled back-> "rolled-back"
-    failure    -> "failed" (after compensation, before re-raising)
+A production execution reaches done only after an independent verifier persists
+an exact deployment receipt. A simulation reaches only the simulated terminal
+state and never invokes receipt verification.
 """
 
 from __future__ import annotations
 
 import asyncio
 from datetime import timedelta
-from typing import Any, Optional
+from typing import Any
 
 from temporalio import workflow
 from temporalio.common import RetryPolicy
@@ -39,10 +17,16 @@ from temporalio.common import RetryPolicy
 with workflow.unsafe.imports_passed_through():
     from bin.release_workflow import activities
     from bin.release_workflow.models import (
+        DEFAULT_RELEASE_VERIFICATION_TASK_QUEUE,
+        PRODUCTION_MODE,
+        SIMULATION_MODE,
         ApprovalDecision,
         BuildInfo,
         CanaryReport,
+        DeploymentEvidence,
+        DeploymentReceipt,
         JudgeVerdict,
+        PreflightInput,
         ReleaseContext,
         ReleaseRequest,
         ReleaseResult,
@@ -52,55 +36,36 @@ with workflow.unsafe.imports_passed_through():
         WorkOrderBatch,
     )
 
-READ_RETRY = RetryPolicy(
-    initial_interval=timedelta(seconds=1),
-    backoff_coefficient=2.0,
-    maximum_attempts=5,
-)
-LM_RETRY = RetryPolicy(
-    initial_interval=timedelta(seconds=2),
-    backoff_coefficient=2.0,
-    maximum_attempts=3,
-)
-BUILDISH_RETRY = RetryPolicy(
-    initial_interval=timedelta(seconds=5),
-    backoff_coefficient=2.0,
-    maximum_attempts=3,
-)
-DEPLOY_RETRY = RetryPolicy(
-    initial_interval=timedelta(seconds=5),
-    backoff_coefficient=2.0,
-    maximum_attempts=2,
-)
-ROLLBACK_RETRY = RetryPolicy(
-    initial_interval=timedelta(seconds=2),
-    backoff_coefficient=2.0,
-    maximum_attempts=5,
-)
-PROJECTION_RETRY = RetryPolicy(
-    initial_interval=timedelta(seconds=1),
-    backoff_coefficient=2.0,
-    maximum_attempts=5,
-)
+
+def _retry(initial_seconds: int, attempts: int) -> RetryPolicy:
+    return RetryPolicy(
+        initial_interval=timedelta(seconds=initial_seconds),
+        backoff_coefficient=2.0,
+        maximum_attempts=attempts,
+    )
+
+
+READ_RETRY = _retry(1, 5)
+LM_RETRY = _retry(2, 3)
+BUILDISH_RETRY = _retry(5, 3)
+DEPLOY_RETRY = _retry(5, 2)
+ROLLBACK_RETRY = _retry(2, 5)
+PROJECTION_RETRY = _retry(1, 5)
 
 STUB_TIMEOUT = timedelta(seconds=30)
 PROJECTION_TIMEOUT = timedelta(seconds=10)
 
+
 @workflow.defn
 class UnityReleaseWorkflow:
     def __init__(self) -> None:
-        self._approval: Optional[ApprovalDecision] = None
+        self._approval: ApprovalDecision | None = None
         self._stages: list[StageResult] = []
         self._current_stage: str = "created"
-        self._projection_run_id: Optional[int] = None
+        self._projection_run_id: int | None = None
 
     @workflow.signal
     def submit_approval(self, decision: ApprovalDecision) -> None:
-        """Human approval Signal — sent by Phoenix LiveView button / CLI.
-
-        First decision wins; later duplicates are ignored (signals must be
-        tolerant of redelivery/dedup concerns on the sender side).
-        """
         if self._approval is None:
             self._approval = decision
 
@@ -115,46 +80,37 @@ class UnityReleaseWorkflow:
     @workflow.run
     async def run(self, req: ReleaseRequest) -> ReleaseResult:
         try:
-            self._current_stage = "record_started"
-            self._projection_run_id = await workflow.execute_activity(
+            self._projection_run_id = await self._run(
+                "record_started",
                 activities.record_started,
                 req,
-                start_to_close_timeout=PROJECTION_TIMEOUT,
-                retry_policy=PROJECTION_RETRY,
+                PROJECTION_RETRY,
+                timeout=PROJECTION_TIMEOUT,
             )
 
-            self._current_stage = "assemble_context"
-            ctx: ReleaseContext = await workflow.execute_activity(
-                activities.assemble_context,
-                req,
-                start_to_close_timeout=STUB_TIMEOUT,
-                retry_policy=READ_RETRY,
+            ctx: ReleaseContext = await self._run(
+                "assemble_context", activities.assemble_context, req, READ_RETRY
             )
             await self._record(
                 "assemble_context",
                 "ok",
                 ctx.note or f"{len(ctx.changelog)} changelog entries",
                 projection_detail={
+                    "repo_key": ctx.repo_key,
+                    "commit_sha": ctx.commit_sha,
                     "snapshot_digest": ctx.snapshot_digest,
+                    "release_mode": ctx.release_mode,
                     "note": ctx.note,
                 },
             )
 
-            self._current_stage = "generate_workorders"
-            batch: WorkOrderBatch = await workflow.execute_activity(
-                activities.generate_workorders,
-                ctx,
-                start_to_close_timeout=STUB_TIMEOUT,
-                retry_policy=LM_RETRY,
+            batch: WorkOrderBatch = await self._run(
+                "generate_workorders", activities.generate_workorders, ctx, LM_RETRY
             )
             await self._record("generate_workorders", "ok", batch.summary)
 
-            self._current_stage = "judging_gate"
-            verdict: JudgeVerdict = await workflow.execute_activity(
-                activities.judging_gate,
-                batch,
-                start_to_close_timeout=STUB_TIMEOUT,
-                retry_policy=LM_RETRY,
+            verdict: JudgeVerdict = await self._run(
+                "judging_gate", activities.judging_gate, batch, LM_RETRY
             )
             if not verdict.passed:
                 await self._record("judging_gate", "failed", verdict.rationale)
@@ -177,7 +133,8 @@ class UnityReleaseWorkflow:
             assert self._approval is not None
             if not self._approval.approved:
                 await self._record(
-                    "approval", "failed",
+                    "approval",
+                    "failed",
                     f"rejected by {self._approval.approver}: {self._approval.reason}",
                 )
                 return await self._roll_back(
@@ -189,40 +146,49 @@ class UnityReleaseWorkflow:
                 "approval", "ok", f"approved by {self._approval.approver}"
             )
 
-            self._current_stage = "sandbox_preflight"
-            preflight = await workflow.execute_activity(
+            preflight = await self._run(
+                "sandbox_preflight",
                 activities.sandbox_preflight,
-                batch,
-                start_to_close_timeout=STUB_TIMEOUT,
-                retry_policy=BUILDISH_RETRY,
+                PreflightInput(request=req, work_orders=batch),
+                BUILDISH_RETRY,
             )
             await self._record("sandbox_preflight", "ok", preflight)
 
-            self._current_stage = "build"
-            info: BuildInfo = await workflow.execute_activity(
-                activities.build,
-                req,
-                start_to_close_timeout=STUB_TIMEOUT,
-                retry_policy=BUILDISH_RETRY,
+            info: BuildInfo = await self._run(
+                "build", activities.build, req, BUILDISH_RETRY
             )
-            await self._record("build", "ok", info.build_id)
+            artifact_detail = {
+                "repo_key": info.repo_key,
+                "commit_sha": info.commit_sha,
+                "artifact_digest": info.artifact_digest,
+                "build_id": info.build_id,
+                "artifact_url": info.artifact_url,
+                "release_mode": info.release_mode,
+            }
+            await self._record(
+                "build", "ok", info.build_id, projection_detail=artifact_detail
+            )
 
-            self._current_stage = "canary"
-            report: CanaryReport = await workflow.execute_activity(
-                activities.canary,
-                info,
-                start_to_close_timeout=STUB_TIMEOUT,
-                retry_policy=DEPLOY_RETRY,
+            report: CanaryReport = await self._run(
+                "canary", activities.canary, info, DEPLOY_RETRY
             )
-            await self._record("canary", "ok", report.canary_url)
+            await self._record(
+                "canary",
+                "ok",
+                report.canary_url,
+                projection_detail={
+                    "repo_key": report.repo_key,
+                    "commit_sha": report.commit_sha,
+                    "artifact_digest": report.artifact_digest,
+                    "canary_url": report.canary_url,
+                    "release_mode": report.release_mode,
+                },
+            )
 
             self._current_stage = "monitor_window"
             await asyncio.sleep(req.monitor_window_seconds)
-            healthy: bool = await workflow.execute_activity(
-                activities.check_canary_health,
-                report,
-                start_to_close_timeout=STUB_TIMEOUT,
-                retry_policy=READ_RETRY,
+            healthy: bool = await self._run(
+                "monitor_window", activities.check_canary_health, report, READ_RETRY
             )
             if not healthy:
                 await self._record("monitor_window", "failed", "canary unhealthy")
@@ -231,43 +197,126 @@ class UnityReleaseWorkflow:
                 )
             await self._record("monitor_window", "ok", "canary healthy")
 
-            self._current_stage = "promote"
-            promoted = await workflow.execute_activity(
-                activities.promote,
-                info,
-                start_to_close_timeout=STUB_TIMEOUT,
-                retry_policy=BUILDISH_RETRY,
+            evidence: DeploymentEvidence = await self._run(
+                "deploy", activities.promote, info, BUILDISH_RETRY
             )
-            await self._record("promote", "ok", promoted)
+            await self._record(
+                "deploy",
+                "simulated" if req.release_mode == SIMULATION_MODE else "ok",
+                evidence.deployment_ref,
+                projection_detail={
+                    "repo_key": evidence.repo_key,
+                    "commit_sha": evidence.commit_sha,
+                    "artifact_digest": evidence.artifact_digest,
+                    "deployment_ref": evidence.deployment_ref,
+                    "provider_receipt_digest": evidence.provider_receipt_digest,
+                    "release_mode": evidence.release_mode,
+                },
+            )
 
-            self._current_stage = "promoted"
+            if req.release_mode == SIMULATION_MODE:
+                self._current_stage = "simulated"
+                await self._set_projection_status(
+                    "simulated",
+                    detail={
+                        "result": "simulated",
+                        "repo_key": req.repo_key,
+                        "commit_sha": req.commit_sha,
+                        "artifact_digest": info.artifact_digest,
+                        "release_mode": SIMULATION_MODE,
+                    },
+                )
+                return ReleaseResult(
+                    status="simulated",
+                    reason="simulation completed; nothing was deployed",
+                    repo_key=req.repo_key,
+                    commit_sha=req.commit_sha,
+                    artifact_digest=info.artifact_digest,
+                    deployment_receipt=None,
+                    stages=self._stages,
+                    approval=self._approval,
+                )
+
+            if req.release_mode != PRODUCTION_MODE:
+                raise RuntimeError("unknown release mode reached deployment")
+
+            receipt: DeploymentReceipt = await self._run(
+                "verify_deployment_receipt",
+                activities.verify_deployment_receipt,
+                evidence,
+                READ_RETRY,
+                task_queue=DEFAULT_RELEASE_VERIFICATION_TASK_QUEUE,
+            )
+            execution = workflow.info()
+            if (
+                receipt.workflow_id != execution.workflow_id
+                or receipt.temporal_run_id != execution.run_id
+                or receipt.repo_key != req.repo_key
+                or receipt.commit_sha != req.commit_sha
+                or receipt.artifact_digest != info.artifact_digest
+            ):
+                raise RuntimeError(
+                    "verified receipt does not match this execution, request, "
+                    "and built artifact"
+                )
+            await self._record(
+                "verify_deployment_receipt",
+                "ok",
+                receipt.receipt_digest,
+                projection_detail=receipt.projection(),
+            )
+
+            self._current_stage = "deployed"
             await self._set_projection_status(
-                "done", detail={"result": "promoted", "build_id": info.build_id}
+                "done",
+                detail={
+                    "result": "deployed",
+                    "repo_key": req.repo_key,
+                    "commit_sha": req.commit_sha,
+                    "artifact_digest": info.artifact_digest,
+                    "release_mode": PRODUCTION_MODE,
+                    "deployment_receipt": receipt.projection(),
+                },
             )
             return ReleaseResult(
-                status="promoted",
-                reason="all stages passed",
-                repo=req.repo,
-                commit=req.commit,
+                status="deployed",
+                reason="deployment independently verified",
+                repo_key=req.repo_key,
+                commit_sha=req.commit_sha,
+                artifact_digest=info.artifact_digest,
+                deployment_receipt=receipt,
                 stages=self._stages,
                 approval=self._approval,
             )
 
         except Exception:
-            self._current_stage = "failed"
-            try:
-                await workflow.execute_activity(
-                    activities.rollback,
-                    "workflow failure — compensating",
-                    start_to_close_timeout=STUB_TIMEOUT,
-                    retry_policy=ROLLBACK_RETRY,
-                )
-                await self._set_projection_status(
-                    "failed", detail={"result": "failed"}
-                )
-            finally:
-                pass
+            await self._run(
+                "failed",
+                activities.rollback,
+                "workflow failure — compensation was not assumed",
+                ROLLBACK_RETRY,
+            )
+            await self._set_projection_status("failed", detail={"result": "failed"})
             raise
+
+    async def _run(
+        self,
+        stage: str,
+        act: Any,
+        arg: Any,
+        retry: RetryPolicy,
+        *,
+        timeout: timedelta = STUB_TIMEOUT,
+        task_queue: str | None = None,
+    ) -> Any:
+        self._current_stage = stage
+        options: dict[str, Any] = {
+            "start_to_close_timeout": timeout,
+            "retry_policy": retry,
+        }
+        if task_queue is not None:
+            options["task_queue"] = task_queue
+        return await workflow.execute_activity(act, arg, **options)
 
     async def _record(
         self,
@@ -275,17 +324,15 @@ class UnityReleaseWorkflow:
         status: str,
         detail: str = "",
         *,
-        projection_detail: Optional[dict[str, Any]] = None,
+        projection_detail: dict[str, Any] | None = None,
     ) -> None:
-        """Accumulate the stage on workflow state AND append it to the
-        projection's stage history (via activity — determinism)."""
         self._stages.append(StageResult(stage=stage, status=status, detail=detail))
         if self._projection_run_id is None:
             return
         merged = dict(projection_detail or {})
         if detail:
             merged.setdefault("summary", detail)
-        await workflow.execute_activity(
+        await self._project(
             activities.record_stage,
             StageRecord(
                 run_id=self._projection_run_id,
@@ -293,42 +340,49 @@ class UnityReleaseWorkflow:
                 status=status,
                 detail=merged or None,
             ),
+        )
+
+    async def _project(self, act: Any, arg: Any) -> None:
+        await workflow.execute_activity(
+            act,
+            arg,
             start_to_close_timeout=PROJECTION_TIMEOUT,
             retry_policy=PROJECTION_RETRY,
         )
 
     async def _set_projection_status(
-        self, status: str, *, detail: Optional[dict[str, Any]] = None
+        self, status: str, *, detail: dict[str, Any] | None = None
     ) -> None:
         if self._projection_run_id is None:
             return
-        await workflow.execute_activity(
+        await self._project(
             activities.set_run_status,
             RunStatusUpdate(
                 run_id=self._projection_run_id, status=status, detail=detail
             ),
-            start_to_close_timeout=PROJECTION_TIMEOUT,
-            retry_policy=PROJECTION_RETRY,
         )
 
     async def _roll_back(self, req: ReleaseRequest, reason: str) -> ReleaseResult:
-        self._current_stage = "rolling_back"
-        detail = await workflow.execute_activity(
-            activities.rollback,
-            reason,
-            start_to_close_timeout=STUB_TIMEOUT,
-            retry_policy=ROLLBACK_RETRY,
+        detail = await self._run(
+            "rolling_back", activities.rollback, reason, ROLLBACK_RETRY
         )
-        await self._record("rollback", "ok", detail)
-        self._current_stage = "rolled_back"
+        await self._record("rollback", "not-executed", detail)
+        self._current_stage = "failed"
         await self._set_projection_status(
-            "rolled-back", detail={"result": "rolled_back", "reason": reason}
+            "failed",
+            detail={
+                "result": "failed",
+                "reason": reason,
+                "repo_key": req.repo_key,
+                "commit_sha": req.commit_sha,
+                "release_mode": req.release_mode,
+            },
         )
         return ReleaseResult(
-            status="rolled_back",
+            status="failed",
             reason=reason,
-            repo=req.repo,
-            commit=req.commit,
+            repo_key=req.repo_key,
+            commit_sha=req.commit_sha,
             stages=self._stages,
             approval=self._approval,
         )

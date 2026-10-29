@@ -1,32 +1,15 @@
-"""Bugsweep-corpus adapter: campaign artifacts -> frozen EvidenceRefs.
-
-Ingests the hand-run campaign material (corpus/bugsweeps-2026-08/ shape)
-so past campaigns become citable landscape evidence:
-
-- campaign INDEX.md ledgers  -> one ref per finding row
-  (``campaign://<campaign>/finding/<slug>``)
-- REVIEW-RULES.md rulesets   -> one ref per numbered rule
-  (``review-rule://<ruleset>/<n>``)
-
-Trust rule: these are HUMAN-AUTHORED team artifacts — TIER2_INTERNAL
-(the raw transcripts / Slack / Sentry bodies behind them are TIER3 and
-enter via their own adapters; git pins are TIER1 via git_local).
-
-Safety:
-- Files are read only from within the configured corpus ``root``; paths or
-  symlinks resolving OUTSIDE the root are refused (the corpus is known to
-  contain absolute symlinks to a remote host's paths — e.g. the dangling
-  .claude/skills/bug-campaign link).
-- Excerpts pass through the shared ``redact_text`` helper (token shapes,
-  ``<@U…>`` mentions) before freezing.
+"""Bugsweep-corpus adapter (corpus/bugsweeps-2026-08/ shape): INDEX.md ledger rows ->
+``campaign://<campaign>/finding/<slug>``, REVIEW-RULES.md rules ->
+``review-rule://<ruleset>/<n>``; all TIER2_INTERNAL. Reads only inside ``root`` (the
+corpus holds absolute symlinks to a remote host); excerpts pass through
+``redact_text``.
 """
 from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Optional
 
-from bin.landscape.adapters._text import bounded_excerpt
+from bin.landscape.adapters._text import bounded_excerpt, limit_bounds
 from bin.landscape.adapters.slack_csv import redact_text
 from bin.landscape.evidence import EvidenceRef, SourceType, TrustTier
 
@@ -51,6 +34,15 @@ def _safe_read(root: Path, rel: str) -> str:
 
 _ROW_RE = re.compile(r"^\|\s*([a-z0-9][a-z0-9-]*)\s*\|(.+)\|\s*$")
 
+def _doc_ref(uri: str, excerpt: str, why: str, max_chars: int) -> EvidenceRef:
+    return EvidenceRef(
+        source_type=SourceType.DOC,
+        canonical_uri=uri,
+        trust_tier=TrustTier.TIER2_INTERNAL,
+        excerpt=bounded_excerpt(redact_text(excerpt), max_chars),
+        why_selected=why,
+    )
+
 def parse_campaign_index(
     text: str,
     *,
@@ -59,12 +51,7 @@ def parse_campaign_index(
     max_chars: int = MAX_EXCERPT_CHARS,
     max_items: int = 50,
 ) -> list[EvidenceRef]:
-    """One TIER2 ref per ledger row (slug in the first table column).
-
-    Header/divider rows are skipped structurally (the slug pattern excludes
-    header text and ``---`` dividers). An EMPTY result raises so pointing
-    this at the wrong file never silently passes.
-    """
+    """One TIER2 ref per ledger row; header/divider rows skipped; an EMPTY result raises."""
     refs: list[EvidenceRef] = []
     for line in text.splitlines():
         m = _ROW_RE.match(line.strip())
@@ -72,16 +59,12 @@ def parse_campaign_index(
             continue
         slug, rest = m.group(1), m.group(2)
         cells = [c.strip() for c in rest.split("|")]
-        excerpt = redact_text(
-            f"finding {slug} — " + " · ".join(c for c in cells if c)
-        )
         refs.append(
-            EvidenceRef(
-                source_type=SourceType.DOC,
-                canonical_uri=f"campaign://{campaign}/finding/{slug}",
-                trust_tier=TrustTier.TIER2_INTERNAL,
-                excerpt=bounded_excerpt(excerpt, max_chars),
-                why_selected=why,
+            _doc_ref(
+                f"campaign://{campaign}/finding/{slug}",
+                f"finding {slug} — " + " · ".join(c for c in cells if c),
+                why,
+                max_chars,
             )
         )
         if len(refs) >= max_items:
@@ -104,20 +87,18 @@ def parse_review_rules(
 ) -> list[EvidenceRef]:
     """One TIER2 ref per ``### N. <rule>`` heading, body attached."""
     refs: list[EvidenceRef] = []
-    current: Optional[list] = None
+    current: list | None = None
 
     def flush() -> None:
         if current is None:
             return
         n, title, body = current
-        excerpt = redact_text("\n".join([title, *body]).strip())
         refs.append(
-            EvidenceRef(
-                source_type=SourceType.DOC,
-                canonical_uri=f"review-rule://{ruleset}/{n}",
-                trust_tier=TrustTier.TIER2_INTERNAL,
-                excerpt=bounded_excerpt(excerpt, max_chars),
-                why_selected=why,
+            _doc_ref(
+                f"review-rule://{ruleset}/{n}",
+                "\n".join([title, *body]).strip(),
+                why,
+                max_chars,
             )
         )
 
@@ -139,21 +120,17 @@ def parse_review_rules(
     return refs[:max_items]
 
 def collect(
-    config: dict, *, why: str, limits: Optional[dict] = None
+    config: dict, *, why: str, limits: dict | None = None
 ) -> list[EvidenceRef]:
-    """config: ``root`` (corpus dir, required) plus any of:
-    ``campaigns`` = {name: relative INDEX.md path}
-    ``rulesets``  = {name: relative REVIEW-RULES.md path}
-    """
+    """config: ``root`` (required), ``campaigns`` {name: INDEX.md path}, ``rulesets``
+    {name: REVIEW-RULES.md path}."""
     root_str = config.get("root", "")
     if not root_str:
         raise BugsweepCorpusError("bugsweep_corpus config requires 'root'")
     root = Path(root_str)
     if not root.is_dir():
         raise BugsweepCorpusError(f"corpus root {root_str!r} is not a directory")
-    limits = limits or {}
-    max_items = max(1, int(limits.get("max_items", 50)))
-    max_chars = int(limits.get("max_chars", MAX_EXCERPT_CHARS))
+    max_items, max_chars = limit_bounds(limits, 50, MAX_EXCERPT_CHARS)
 
     refs: list[EvidenceRef] = []
     for name, rel in (config.get("campaigns") or {}).items():

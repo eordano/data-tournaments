@@ -1,50 +1,39 @@
 defmodule TournamentUi.FixBranches do
   @moduledoc """
-  Read-only Elixir adapter over the fix-branch loop tables in the fabric
-  SQLite DB (`fix_branch`, `fix_branch_validation`, `fix_branch_review` —
-  see bin/fix_branches.py and bin/judgement_schema.sql).
-
-  Python owns the schema and all writes; Elixir reads only and never
-  executes DDL. Older fabric DBs may predate these tables entirely — every
-  reader treats "no such table" as empty results, never a crash
-  (Catalog/WorkflowRuns/Campaigns precedent).
-
-  `list_branches/0` carries, per branch, the LATEST validation summary
-  ("RED r/i GREEN g/t GUARD p/t") and the LATEST review decision.
-  `get_branch/1` returns the full evidence trail (ALL validation rows, ALL
-  review rows) plus `current?` — whether the latest validation actually
-  tested the branch's current head (`tested_sha == head_sha`). A branch is
-  decidable in the UI only when its status is `validated`, the latest
-  validation passed, AND it is current; Python enforces the same rule for
-  real on write.
+  Read-only adapter over `fix_branch`, `fix_branch_validation`, `fix_branch_review`
+  (bin/fix_branches.py owns schema and writes; missing tables read as empty). `current?` means
+  the latest validation tested the branch head; a branch is decidable only when `validated`,
+  passing AND current, which Python enforces on write.
   """
 
-  alias Exqlite.Sqlite3
+  alias TournamentUi.{Db, Diff}
 
-  # Rendered diffs are capped (bytes) so a pathological patch can never blow
-  # up the page; the UI shows an honest "truncated" chip when this bites.
   @diff_cap 200_000
 
-  # Validation logs are capped harder — they are evidence transcripts, not
-  # documents; the scorecard shows an honest "truncated" note when this bites.
   @log_cap 100_000
+  @log_head_cap 35_000
+  @log_tail_cap @log_cap - @log_head_cap
 
-  @branch_columns "id, finding_id, workorder_ref, repo_path, branch_name, " <>
-                    "base_sha, head_sha, patch_digest, status, created_at, updated_at"
+  @osc_sequence ~r/\x1B\].*?(?:\x07|\x1B\\)/s
+  @unterminated_osc_sequence ~r/\x1B\].*\z/s
+  @csi_sequence ~r/\x1B\[[0-?]*[ -\/]*[@-~]/
+  @escape_sequence ~r/\x1B[ -\/]*[@-~]/
+  @terminal_control ~r/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/
 
-  @validation_columns "id, fix_branch_id, tested_sha, red_cmd, red_intended, " <>
-                        "red_observed, green_cmd, green_total, green_passed, " <>
-                        "guard_total, guard_passed, passed, log_digest, created_at"
+  @branch_keys ~w(id finding_id workorder_ref repo_path branch_name base_sha head_sha patch_digest
+                  status created_at updated_at)a
+  @validation_keys ~w(id fix_branch_id tested_sha red_cmd red_intended red_observed green_cmd
+                      green_total green_passed guard_total guard_passed passed log_digest
+                      created_at)a
+  @review_keys ~w(id fix_branch_id tested_sha reviewer decision rationale approval_event_id
+                  created_at)a
+  @ship_keys ~w(id fix_branch_id workflow_id tested_sha requested_by created_at)a
+  @branch_columns Enum.join(@branch_keys, ", ")
+  @validation_columns Enum.join(@validation_keys, ", ")
+  @review_columns Enum.join(@review_keys, ", ")
+  @ship_columns Enum.join(@ship_keys, ", ")
 
-  @review_columns "id, fix_branch_id, tested_sha, reviewer, decision, rationale, " <>
-                    "approval_event_id, created_at"
-
-  @doc """
-  All fix branches, newest first (id DESC). Each row carries
-  `validation_summary` ("RED r/i GREEN g/t GUARD p/t" from the LATEST
-  validation, "—" when none), `validation_passed` (boolean, latest row),
-  and `review_decision` (latest review's decision or nil).
-  """
+  @doc "All fix branches, newest first, each with `validation_summary` (`RED r/i GREEN g/t GUARD p/t` or `—`), `validation_passed` and `review_decision`."
   def list_branches do
     sql = "SELECT #{@branch_columns} FROM fix_branch ORDER BY id DESC"
 
@@ -54,14 +43,15 @@ defmodule TournamentUi.FixBranches do
         reviews = reviews_by_branch()
 
         Enum.map(rows, fn row ->
-          branch = branch_to_map(row)
+          branch = Db.row(row, @branch_keys)
           latest_v = validations |> Map.get(branch.id, []) |> List.last()
           latest_r = reviews |> Map.get(branch.id, []) |> List.last()
 
-          branch
-          |> Map.put(:validation_summary, validation_summary(latest_v))
-          |> Map.put(:validation_passed, latest_v != nil and latest_v.passed == 1)
-          |> Map.put(:review_decision, latest_r && latest_r.decision)
+          Map.merge(branch, %{
+            validation_summary: validation_summary(latest_v),
+            validation_passed: latest_v != nil and latest_v.passed == 1,
+            review_decision: latest_r && latest_r.decision
+          })
         end)
 
       _ ->
@@ -70,40 +60,36 @@ defmodule TournamentUi.FixBranches do
   end
 
   @doc """
-  One branch by id with its full evidence trail: `validations` (ALL rows,
-  oldest first), `reviews` (ALL rows, oldest first), and `current?` — true
-  only when the LATEST validation's `tested_sha` equals the branch's
-  `head_sha`. Nil when the branch doesn't exist or the tables are missing.
-
-  Also carries the branch's patch as evidence: `diff` is the unified diff
-  text read from `$DATA_TOURNAMENTS_HOME/branch-diffs/<patch_digest>.patch`
-  (nil when the env, digest, or file is missing — never a crash),
-  `changed_files` is a per-file `%{path, additions, deletions}` summary
-  parsed from that text, and `diff_truncated?` is true when the rendered
-  text was capped at #{@diff_cap} bytes (counts still come from the full
-  file, so they stay honest).
+  One branch by id (nil when absent) with all `validations` and `reviews` oldest first, `current?`,
+  and its patch read from `$DATA_TOURNAMENTS_HOME/branch-diffs/<patch_digest>.patch`.
+  `diff_files` is parsed from the complete patch with the parser's independent per-file bounds;
+  `changed_files` contains complete-patch counts. `diff` is only the #{@diff_cap}-byte bounded
+  raw fallback and `diff_truncated?` describes that fallback, never the indexed file list.
   """
   def get_branch(id) when is_integer(id) do
     sql = "SELECT #{@branch_columns} FROM fix_branch WHERE id = ?"
 
     case query(sql, [id]) do
       {:ok, [row]} ->
-        branch = branch_to_map(row)
+        branch = Db.row(row, @branch_keys)
         validations = branch_validations(branch.id)
         latest = List.last(validations)
         raw_diff = read_raw_diff(branch.patch_digest)
+        diff_files = Diff.parse_unified(raw_diff)
         {diff, truncated?} = cap_diff(raw_diff)
 
-        branch
-        |> Map.put(:validations, validations)
-        |> Map.put(:reviews, branch_reviews(branch.id))
-        |> Map.put(:current?, latest != nil and latest.tested_sha == branch.head_sha)
-        |> Map.put(:diff, diff)
-        |> Map.put(:changed_files, parse_changed_files(raw_diff))
-        |> Map.put(:diff_truncated?, truncated?)
-        |> Map.put(:harness_tampered?, harness_tampered?(latest))
-        |> Map.put(:authoring, branch_authoring(branch.id))
-        |> Map.put(:ship, branch_ship(branch.id))
+        Map.merge(branch, %{
+          validations: validations,
+          reviews: branch_reviews(branch.id),
+          current?: latest != nil and latest.tested_sha == branch.head_sha,
+          diff: diff,
+          diff_files: diff_files,
+          changed_files: parse_changed_files(raw_diff),
+          diff_truncated?: truncated?,
+          harness_tampered?: harness_tampered?(latest),
+          authoring: branch_authoring(branch.id),
+          ship: latest_ship("fix_branch_id", branch.id)
+        })
 
       _ ->
         nil
@@ -119,9 +105,11 @@ defmodule TournamentUi.FixBranches do
 
   def get_branch(_), do: nil
 
-  # Mirrors bin/fix_branches.py summary: latest validation row only.
   @doc false
   def validation_summary(nil), do: "—"
+
+  def validation_summary(%{red_cmd: nil, red_observed: nil, red_intended: nil} = v),
+    do: "CHECKS #{v.green_passed}/#{v.green_total}"
 
   def validation_summary(v) do
     "RED #{v.red_observed}/#{v.red_intended} " <>
@@ -129,11 +117,6 @@ defmodule TournamentUi.FixBranches do
       "GUARD #{v.guard_passed}/#{v.guard_total}"
   end
 
-  # ── diff evidence ─────────────────────────────────────────────────────────
-
-  # The unified diff lives beside the DB, keyed by patch_digest (contract
-  # with bin/: $DATA_TOURNAMENTS_HOME/branch-diffs/<digest>.patch). Every
-  # miss — unset env, nil digest, absent file — is nil, never a crash.
   defp read_raw_diff(nil), do: nil
   defp read_raw_diff(""), do: nil
 
@@ -153,17 +136,14 @@ defmodule TournamentUi.FixBranches do
   end
 
   defp cap_diff(nil), do: {nil, false}
+  defp cap_diff(text), do: cap(text, @diff_cap)
 
-  defp cap_diff(text) do
-    if byte_size(text) > @diff_cap do
-      {text |> binary_slice(0, @diff_cap) |> trim_partial_utf8(), true}
-    else
-      {text, false}
-    end
+  defp cap(text, limit) do
+    if byte_size(text) > limit,
+      do: {text |> binary_slice(0, limit) |> trim_partial_utf8(), true},
+      else: {text, false}
   end
 
-  # A byte cap can land mid-codepoint; drop trailing bytes until the string
-  # is valid again so the renderer never sees broken UTF-8.
   defp trim_partial_utf8(bin) do
     if String.valid?(bin) or byte_size(bin) == 0 do
       bin
@@ -172,10 +152,6 @@ defmodule TournamentUi.FixBranches do
     end
   end
 
-  # Per-file %{path, additions, deletions} from unified diff text. File
-  # sections open with "diff --git a/<path> b/<path>"; inside a section,
-  # +/- body lines are counted (headers "+++"/"---" excluded). Anything
-  # that doesn't parse contributes nothing — this is a summary, not a parser.
   @doc false
   def parse_changed_files(nil), do: []
 
@@ -208,9 +184,6 @@ defmodule TournamentUi.FixBranches do
     |> Enum.reverse()
   end
 
-  # "diff --git a/lib/foo.ex b/lib/foo.ex" → "lib/foo.ex" (the b/ side —
-  # where the file ends up). Falls back to the raw header when it doesn't
-  # match the expected shape.
   defp diff_header_path(line) do
     case Regex.run(~r{^diff --git a/(.+) b/(.+)$}, line) do
       [_, _a, b] -> b
@@ -218,11 +191,6 @@ defmodule TournamentUi.FixBranches do
     end
   end
 
-  # ── authoring provenance (branch_authoring, sibling contract) ────────────
-
-  # LATEST branch_authoring row for a branch (append-only: corrections are
-  # new rows, so the newest one is the truth). Older DBs predate the table —
-  # any query failure is nil, never a crash.
   defp branch_authoring(branch_id) do
     sql =
       "SELECT id, fix_branch_id, backend, workorder_ref, base_sha, head_sha, " <>
@@ -230,104 +198,49 @@ defmodule TournamentUi.FixBranches do
         "WHERE fix_branch_id = ? ORDER BY id DESC LIMIT 1"
 
     case query(sql, [branch_id]) do
-      {:ok, [[id, fb_id, backend, workorder_ref, base_sha, head_sha, digest, prov, created_at]]} ->
-        %{
-          id: id,
-          fix_branch_id: fb_id,
-          backend: backend,
-          workorder_ref: workorder_ref,
-          base_sha: base_sha,
-          head_sha: head_sha,
-          patch_digest: digest,
-          provenance: prov,
-          created_at: created_at
-        }
+      {:ok, [row]} ->
+        Db.row(
+          row,
+          ~w(id fix_branch_id backend workorder_ref base_sha head_sha patch_digest provenance created_at)a
+        )
 
       _ ->
         nil
     end
   end
 
-  # ── ship record (fix_branch_ship, sibling contract) ──────────────────────
-
-  # LATEST fix_branch_ship row — the workflow a 'shipping' branch rides on.
-  # The table is append-only and may not exist yet; nil on any miss.
-  defp branch_ship(branch_id) do
+  defp latest_ship(column, value) do
     sql =
-      "SELECT id, fix_branch_id, workflow_id, tested_sha, requested_by, created_at " <>
-        "FROM fix_branch_ship WHERE fix_branch_id = ? ORDER BY id DESC LIMIT 1"
+      "SELECT #{@ship_columns} FROM fix_branch_ship WHERE #{column} = ? ORDER BY id DESC LIMIT 1"
 
-    case query(sql, [branch_id]) do
-      {:ok, [[id, fb_id, workflow_id, tested_sha, requested_by, created_at]]} ->
-        %{
-          id: id,
-          fix_branch_id: fb_id,
-          workflow_id: workflow_id,
-          tested_sha: tested_sha,
-          requested_by: requested_by,
-          created_at: created_at
-        }
-
-      _ ->
-        nil
+    case query(sql, [value]) do
+      {:ok, [row]} -> Db.row(row, @ship_keys)
+      _ -> nil
     end
   end
 
-  @doc """
-  The LATEST fix_branch_ship row referencing a Temporal workflow id — how
-  /runs/show links a release run back to the branch it shipped from. Nil
-  when no ship row references the workflow, the table doesn't exist, or
-  the id is not a string — never a crash.
-  """
-  def ship_for_workflow(workflow_id) when is_binary(workflow_id) and workflow_id != "" do
-    sql =
-      "SELECT id, fix_branch_id, workflow_id, tested_sha, requested_by, created_at " <>
-        "FROM fix_branch_ship WHERE workflow_id = ? ORDER BY id DESC LIMIT 1"
-
-    case query(sql, [workflow_id]) do
-      {:ok, [[id, fb_id, wf_id, tested_sha, requested_by, created_at]]} ->
-        %{
-          id: id,
-          fix_branch_id: fb_id,
-          workflow_id: wf_id,
-          tested_sha: tested_sha,
-          requested_by: requested_by,
-          created_at: created_at
-        }
-
-      _ ->
-        nil
-    end
-  end
+  @doc "The LATEST `fix_branch_ship` row for a Temporal workflow id, or nil (missing table/non-string id included)."
+  def ship_for_workflow(workflow_id) when is_binary(workflow_id) and workflow_id != "",
+    do: latest_ship("workflow_id", workflow_id)
 
   def ship_for_workflow(_), do: nil
 
-  # ── harness-tamper refusal evidence ───────────────────────────────────────
-
-  # bin/branch_validator.py refuses BEFORE running any candidate code when
-  # base..head touches a protected harness file: it writes a passed=0
-  # validation whose stored log STARTS with 'HARNESS-TAMPERED:'. The UI
-  # derives the refusal banner from that first line of the LATEST
-  # validation's log — no new schema, no fabrication. Any miss (no
-  # validation, no digest, no log file) is false, never a crash.
+  # bin/branch_validator.py refuses before running candidate code when base..head touches a
+  # protected harness file, writing a passed=0 validation whose log starts 'HARNESS-TAMPERED:'.
   defp harness_tampered?(nil), do: false
 
   defp harness_tampered?(validation) do
     case read_log(validation.log_digest) do
-      {:ok, text, _truncated?} -> String.starts_with?(text, "HARNESS-TAMPERED")
+      {:ok, excerpt} -> String.starts_with?(excerpt.head, "HARNESS-TAMPERED")
       _ -> false
     end
   end
 
-  # ── validation log evidence ───────────────────────────────────────────────
-
   @doc """
-  Read a validation log by digest. The catalyrst-run contract stores logs at
-  `$DATA_TOURNAMENTS_HOME/branch-logs/<digest>.log`; the branch_validator
-  stores them content-addressed in the CAS
-  (`$DATA_TOURNAMENTS_HOME/cas/sha256/<first-2-hex>/<hex>`) — both paths are
-  tried in that order. Returns `{:ok, text, truncated?}` (capped at
-  #{@log_cap} bytes) or `:not_found` — never a crash.
+  Validation log by digest from `$DATA_TOURNAMENTS_HOME/branch-logs/<digest>.log`, then the CAS
+  `cas/sha256/<2hex>/<hex>`. Returns `{:ok, excerpt}` or `:not_found`; `excerpt` contains a
+  terminal-control-free `head`, an optional decisive `tail`, truncation/omission metadata, and
+  never more than #{@log_cap} rendered bytes. The source file remains complete in storage.
   """
   def read_log(digest) when is_binary(digest) and digest != "" do
     case System.get_env("DATA_TOURNAMENTS_HOME") do
@@ -342,8 +255,7 @@ defmodule TournamentUi.FixBranches do
         |> Enum.find_value(:not_found, fn path ->
           case File.read(path) do
             {:ok, text} ->
-              {capped, truncated?} = cap_log(text)
-              {:ok, capped, truncated?}
+              {:ok, log_excerpt(text)}
 
             _ ->
               nil
@@ -354,28 +266,68 @@ defmodule TournamentUi.FixBranches do
 
   def read_log(_), do: :not_found
 
-  defp cap_log(text) do
-    if byte_size(text) > @log_cap do
-      {text |> binary_slice(0, @log_cap) |> trim_partial_utf8(), true}
+  defp log_excerpt(text) do
+    {text, terminal_noise_removed?} = normalize_log(text)
+
+    if byte_size(text) <= @log_cap do
+      %{
+        head: text,
+        tail: nil,
+        truncated?: false,
+        omitted_bytes: 0,
+        terminal_noise_removed?: terminal_noise_removed?
+      }
     else
-      {text, false}
+      head = utf8_prefix(text, @log_head_cap)
+      tail = utf8_suffix(text, @log_tail_cap)
+
+      %{
+        head: head,
+        tail: tail,
+        truncated?: true,
+        omitted_bytes: byte_size(text) - byte_size(head) - byte_size(tail),
+        terminal_noise_removed?: terminal_noise_removed?
+      }
     end
   end
 
-  # ── row plumbing ─────────────────────────────────────────────────────────
+  defp normalize_log(text) do
+    valid = String.replace_invalid(text, "�")
+
+    cleaned =
+      valid
+      |> String.replace(@osc_sequence, "")
+      |> String.replace(@unterminated_osc_sequence, "")
+      |> String.replace(@csi_sequence, "")
+      |> String.replace(@escape_sequence, "")
+      |> String.replace(@terminal_control, "")
+      |> String.replace("\r\n", "\n")
+      |> String.replace("\r", "\n")
+
+    {cleaned, cleaned != text}
+  end
+
+  defp utf8_prefix(text, limit),
+    do: text |> binary_slice(0, limit) |> trim_partial_utf8()
+
+  defp utf8_suffix(text, limit) do
+    size = byte_size(text)
+    start = max(size - limit, 0)
+    text |> binary_slice(start, size - start) |> trim_partial_utf8_start()
+  end
+
+  defp trim_partial_utf8_start(bin) do
+    if String.valid?(bin) or byte_size(bin) == 0 do
+      bin
+    else
+      trim_partial_utf8_start(binary_slice(bin, 1, byte_size(bin) - 1))
+    end
+  end
 
   defp validations_by_branch do
     sql = "SELECT #{@validation_columns} FROM fix_branch_validation ORDER BY id"
 
-    case query(sql, []) do
-      {:ok, rows} ->
-        rows
-        |> Enum.map(&validation_to_map/1)
-        |> Enum.group_by(& &1.fix_branch_id)
-
-      _ ->
-        %{}
-    end
+    Db.rows(query(sql, []), @validation_keys) |> Enum.group_by(& &1.fix_branch_id)
   end
 
   defp branch_validations(branch_id) do
@@ -383,24 +335,13 @@ defmodule TournamentUi.FixBranches do
       "SELECT #{@validation_columns} FROM fix_branch_validation " <>
         "WHERE fix_branch_id = ? ORDER BY id"
 
-    case query(sql, [branch_id]) do
-      {:ok, rows} -> Enum.map(rows, &validation_to_map/1)
-      _ -> []
-    end
+    Db.rows(query(sql, [branch_id]), @validation_keys)
   end
 
   defp reviews_by_branch do
     sql = "SELECT #{@review_columns} FROM fix_branch_review ORDER BY id"
 
-    case query(sql, []) do
-      {:ok, rows} ->
-        rows
-        |> Enum.map(&review_to_map/1)
-        |> Enum.group_by(& &1.fix_branch_id)
-
-      _ ->
-        %{}
-    end
+    Db.rows(query(sql, []), @review_keys) |> Enum.group_by(& &1.fix_branch_id)
   end
 
   defp branch_reviews(branch_id) do
@@ -408,130 +349,8 @@ defmodule TournamentUi.FixBranches do
       "SELECT #{@review_columns} FROM fix_branch_review " <>
         "WHERE fix_branch_id = ? ORDER BY id"
 
-    case query(sql, [branch_id]) do
-      {:ok, rows} -> Enum.map(rows, &review_to_map/1)
-      _ -> []
-    end
+    Db.rows(query(sql, [branch_id]), @review_keys)
   end
 
-  defp branch_to_map([
-         id,
-         finding_id,
-         workorder_ref,
-         repo_path,
-         branch_name,
-         base_sha,
-         head_sha,
-         patch_digest,
-         status,
-         created_at,
-         updated_at
-       ]) do
-    %{
-      id: id,
-      finding_id: finding_id,
-      workorder_ref: workorder_ref,
-      repo_path: repo_path,
-      branch_name: branch_name,
-      base_sha: base_sha,
-      head_sha: head_sha,
-      patch_digest: patch_digest,
-      status: status,
-      created_at: created_at,
-      updated_at: updated_at
-    }
-  end
-
-  defp validation_to_map([
-         id,
-         fix_branch_id,
-         tested_sha,
-         red_cmd,
-         red_intended,
-         red_observed,
-         green_cmd,
-         green_total,
-         green_passed,
-         guard_total,
-         guard_passed,
-         passed,
-         log_digest,
-         created_at
-       ]) do
-    %{
-      id: id,
-      fix_branch_id: fix_branch_id,
-      tested_sha: tested_sha,
-      red_cmd: red_cmd,
-      red_intended: red_intended,
-      red_observed: red_observed,
-      green_cmd: green_cmd,
-      green_total: green_total,
-      green_passed: green_passed,
-      guard_total: guard_total,
-      guard_passed: guard_passed,
-      passed: passed,
-      log_digest: log_digest,
-      created_at: created_at
-    }
-  end
-
-  defp review_to_map([
-         id,
-         fix_branch_id,
-         tested_sha,
-         reviewer,
-         decision,
-         rationale,
-         approval_event_id,
-         created_at
-       ]) do
-    %{
-      id: id,
-      fix_branch_id: fix_branch_id,
-      tested_sha: tested_sha,
-      reviewer: reviewer,
-      decision: decision,
-      rationale: rationale,
-      approval_event_id: approval_event_id,
-      created_at: created_at
-    }
-  end
-
-  # ── private ────────────────────────────────────────────────────────────
-
-  defp db_path do
-    home = System.get_env("DATA_TOURNAMENTS_HOME") || "/tmp/data-tournaments"
-    Path.join(home, "judgements.db")
-  end
-
-  # Catalog.query/2 shape: readonly open, busy_timeout, missing tables raise
-  # inside prepare, get caught, and callers translate to empty results.
-  defp query(sql, params) do
-    if not File.exists?(db_path()) do
-      {:error, :no_db}
-    else
-      {:ok, conn} = Sqlite3.open(db_path(), mode: :readonly)
-
-      try do
-        :ok = Sqlite3.execute(conn, "PRAGMA busy_timeout = 5000")
-        {:ok, stmt} = Sqlite3.prepare(conn, sql)
-        :ok = Sqlite3.bind(stmt, params)
-        rows = collect(conn, stmt, [])
-        Sqlite3.release(conn, stmt)
-        {:ok, Enum.reverse(rows)}
-      catch
-        kind, value -> {:error, {kind, value}}
-      after
-        Sqlite3.close(conn)
-      end
-    end
-  end
-
-  defp collect(conn, stmt, acc) do
-    case Sqlite3.step(conn, stmt) do
-      {:row, row} -> collect(conn, stmt, [row | acc])
-      :done -> acc
-    end
-  end
+  defp query(sql, params), do: Db.query(sql, params)
 end

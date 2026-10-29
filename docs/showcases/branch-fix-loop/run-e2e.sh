@@ -12,7 +12,10 @@ export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
 cd "$ROOT"
 
 jqget() { python3 -c "import json,sys; print(json.load(sys.stdin)$1)"; }
-step() { echo; echo "━━ $1"; }
+step() {
+  echo
+  echo "━━ $1"
+}
 
 step "0. init + landscape seed + policies [REAL LOCAL]"
 python3 bin/catalog.py init
@@ -31,8 +34,8 @@ FINDING_ID=$(python3 bin/campaigns.py create-finding --campaign bfl-retry \
   --slug retry-carried-deadline \
   --title "Retry reuses attempt-1 deadline; attempt 2 starved and unlogged" \
   --source-kind sentry-csv \
-  --root-cause "Deadline computed once before the loop; clone carries fired budget" \
-  | jqget '["id"]')
+  --root-cause "Deadline computed once before the loop; clone carries fired budget" |
+  jqget '["id"]')
 python3 bin/campaigns.py set-finding-state --campaign bfl-retry \
   --slug retry-carried-deadline --state investigating
 echo "FINDING_ID=$FINDING_ID"
@@ -49,12 +52,12 @@ echo "A_ID=$A_ID B_ID=$B_ID"
 step "3. validate each branch in an ISOLATED detached worktree [REAL LOCAL — no merges]"
 python3 bin/fix_branches.py validate --id "$A_ID" \
   --red-cmd ./red.sh --green-cmd ./green.sh --guard-cmd ./guard.sh \
-  > "$ART/validation-A.json"
+  >"$ART/validation-A.json"
 python3 bin/fix_branches.py validate --id "$B_ID" \
   --red-cmd ./red.sh --green-cmd ./green.sh --guard-cmd ./guard.sh \
-  > "$ART/validation-B.json"
-python3 bin/fix_branches.py get --id "$A_ID" > "$ART/branch-A.json"
-python3 bin/fix_branches.py get --id "$B_ID" > "$ART/branch-B.json"
+  >"$ART/validation-B.json"
+python3 bin/fix_branches.py get --id "$A_ID" >"$ART/branch-A.json"
+python3 bin/fix_branches.py get --id "$B_ID" >"$ART/branch-B.json"
 
 step "4. invariant check [REAL LOCAL]"
 python3 - "$A_ID" "$B_ID" <<'PY'

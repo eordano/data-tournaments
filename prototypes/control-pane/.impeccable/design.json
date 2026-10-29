@@ -1,0 +1,53 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-09-07T19:06:59Z",
+  "title": "Data tournaments control pane prototype",
+  "extensions": {
+    "shadows": [{ "name": "announcement", "value": "0 8px 24px #25262320", "purpose": "Temporary status feedback only." }],
+    "motion": [
+      { "name": "control-state", "value": "130ms ease-out", "purpose": "Button and stage background/border changes." },
+      { "name": "feedback-arrival", "value": "300ms cubic-bezier(.16, 1, .3, 1)", "purpose": "Rework feedback background settles from #f4d4b8 to the accent-soft surface; disabled for reduced motion." }
+    ],
+    "breakpoints": [
+      { "name": "narrow", "value": "760px" },
+      { "name": "compact-desktop", "value": "1150px" },
+      { "name": "wide", "value": "1600px" }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary action", "kind": "button", "refersTo": "button-primary",
+      "description": "Commit a local review decision.",
+      "html": "<button class=\"ds-primary\">Record decision</button>",
+      "css": ".ds-primary{background:var(--ink,#252623);color:var(--surface,#fff);padding:9px 14px;min-height:40px;border:1px solid transparent;border-radius:5px;font:600 13px/1.4 system-ui;cursor:pointer}.ds-primary:hover{background:#43453f}.ds-primary:focus-visible{outline:2px solid var(--accent,#ae481a);outline-offset:4px}"
+    },
+    {
+      "name": "Prompt field", "kind": "input", "description": "Editable instructions with visible context variables.",
+      "html": "<label for=\"ds-prompt\">Stage prompt</label><textarea id=\"ds-prompt\" class=\"ds-prompt\">Review {{work_order}} against {{goal}}.</textarea>",
+      "css": ".ds-prompt{display:block;box-sizing:border-box;width:100%;min-height:120px;margin-top:8px;padding:16px;border:1px solid #babdb3;border-radius:5px;background:var(--surface,#fff);color:var(--ink,#252623);font:12px/1.65 monospace;resize:vertical;caret-color:var(--accent,#ae481a)}.ds-prompt:focus-visible{outline:2px solid var(--accent,#ae481a);outline-offset:4px}"
+    },
+    {
+      "name": "Selected stage", "kind": "nav", "description": "Number and text jointly identify the active workflow stage.",
+      "html": "<button class=\"ds-stage\" aria-current=\"step\"><span>4</span>Implement</button>",
+      "css": ".ds-stage{display:flex;align-items:center;gap:11px;padding:10px;border:1px solid #e9cdb8;border-radius:5px;background:var(--accent-soft,#fdf0e7);color:var(--ink,#252623);font:600 12px system-ui;cursor:pointer}.ds-stage span{display:grid;place-items:center;width:27px;height:27px;border-radius:50%;background:var(--accent,#ae481a);color:#fff}.ds-stage:hover{border-color:var(--accent,#ae481a)}.ds-stage:focus-visible{outline:2px solid var(--accent,#ae481a);outline-offset:4px}"
+    },
+    {
+      "name": "Check status", "kind": "chip", "description": "A text verdict accompanies semantic check color.",
+      "html": "<span class=\"ds-pass\">Passed</span>",
+      "css": ".ds-pass{display:inline-block;padding:3px 7px;border-radius:4px;background:var(--green-soft,#edf6f0);color:var(--green,#27654a);font:11px/1.5 system-ui}"
+    },
+    {
+      "name": "Rework feedback", "kind": "custom", "description": "Work-order identity and actionable judgment travel together.",
+      "html": "<div class=\"ds-feedback\"><strong>Returned from implementation quality · WO-014</strong><p>Add timeout recovery coverage and rerun the linked checks.</p></div>",
+      "css": ".ds-feedback{padding:14px;border:1px solid #e6cbb6;border-radius:5px;background:var(--accent-soft,#fdf0e7);color:var(--ink,#252623);font:12px/1.5 system-ui}.ds-feedback strong{display:block;margin-bottom:5px}.ds-feedback p{margin:0}"
+    }
+  ],
+  "narrative": {
+    "northStar": "A domain's control pane",
+    "overview": "Observed system of the standalone HTML feedback prototype; neutral working surfaces, editable stage prompts, source evidence, and explicit decisions.",
+    "keyCharacteristics": ["Ordered stages", "Independent source selection", "Visible decision ownership", "Feedback beside implementation"],
+    "rules": [],
+    "dos": ["Keep evidence and routing attached to the same work order.", "Pair semantic colors with readable status text."],
+    "donts": ["Do not imply sample actions execute against live systems.", "Do not equate lower priority with discard."]
+  }
+}

@@ -1,20 +1,8 @@
-"""Role-shaped ContextPacks.
-
-A ContextPack is the immutable projection of a LandscapeSnapshot for one
-role. The role-shaping policy is the security boundary of the platform:
-
-* EXECUTOR — runs tools. Tier-3 (external, untrusted) evidence is EXCLUDED
-  entirely: untrusted text must never sit in the context of the role that
-  can act (prompt-injection containment).
-* JUDGE — compares artifacts. Sees tier-3 evidence but every tier-3 ref is
-  listed in ``flagged_evidence_ids`` so the judge prompt can mark it as
-  untrusted.
-* CREATOR — drafts work orders. Sees everything; tier labels ride along on
-  each EvidenceRef (``trust_tier``), and ``tier_labels`` gives an id → tier
-  index for prompt rendering.
-
-Packs carry NO approval or authorization state — approvals belong to the
-workflow runtime (Temporal signals), never to the context artifact.
+"""Role-shaped ContextPacks: the immutable projection of a LandscapeSnapshot for one
+role, and the platform's security boundary. EXECUTOR excludes tier-3 entirely
+(prompt-injection containment); JUDGE sees tier-3 but lists it in
+``flagged_evidence_ids``; CREATOR sees all, with ``tier_labels`` (id -> tier). Packs
+carry no approval state.
 """
 from __future__ import annotations
 
@@ -26,6 +14,7 @@ import pydantic
 from bin.landscape.canonical import content_digest
 from bin.landscape.evidence import EvidenceRef, TrustTier
 from bin.landscape.snapshot import LandscapeSnapshot
+
 
 class Role(str, Enum):
     CREATOR = "creator"
@@ -66,11 +55,7 @@ class ContextPack(pydantic.BaseModel):
 def build_pack(
     snapshot: LandscapeSnapshot, role: Role, *, created_at: str = ""
 ) -> ContextPack:
-    """Project ``snapshot`` into an immutable pack for ``role``.
-
-    This factory is the ONLY sanctioned way to build a pack from a snapshot;
-    it enforces the role-shaping policy described in the module docstring.
-    """
+    """The ONLY sanctioned snapshot -> pack projection; enforces the role policy."""
     role = Role(role)
     if role is Role.EXECUTOR:
         evidence = tuple(

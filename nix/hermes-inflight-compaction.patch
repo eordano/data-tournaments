@@ -1,0 +1,27 @@
+--- a/agent/context_compressor.py
++++ b/agent/context_compressor.py
+@@ -4739,6 +4739,12 @@ Write only the summary body. Do not include any preamble or prefix."""
+         last_asst_idx = self._find_last_assistant_message_idx(messages, head_end)
+         if last_asst_idx < 0 or last_asst_idx >= cut_idx:
+             return cut_idx
++        # Commentary attached to an old tool call is not a completed reply.
++        # Local models may emit only tool calls afterward; pinning that old
++        # commentary retains the entire unfinished run. The task is replayed
++        # separately, and normal boundary alignment preserves tool groups.
++        if messages[last_asst_idx].get("tool_calls") and self._find_inflight_user_task(messages) is not None:
++            return cut_idx
+         new_cut = self._align_boundary_backward(messages, last_asst_idx)
+         if not self.quiet_mode:
+             logger.debug(
+@@ -4757,6 +4763,11 @@ Write only the summary body. Do not include any preamble or prefix."""
+         last_user_idx = self._find_last_user_message_idx(messages, head_end)
+         if last_user_idx < 0 or last_user_idx >= cut_idx:
+             return cut_idx
++        # The unfinished task is replayed verbatim by _finalize_compressed.
++        # Keeping every tool turn since that task defeats the bounded tail on
++        # long autonomous runs. Completed turns retain the existing anchor.
++        if self._find_inflight_user_task(messages) is messages[last_user_idx]:
++            return cut_idx
+         # A user message is already a clean boundary; _align_boundary_backward would
+         # needlessly pull the cut into the preceding tool group.
+         if not self.quiet_mode:

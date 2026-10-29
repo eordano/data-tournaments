@@ -1,20 +1,5 @@
 defmodule TournamentUi.SweepGraph do
-  @moduledoc """
-  Node-graph model for the visual sweep designer (/designer).
-
-  A SweepSpec is a fixed pipeline with variable multiplicity in two places
-  (corpus sources, lenses), so the graph is typed, not free-form: corpus*
-  -> intake -> lens*/human -> rounds -> validation -> publish. Nodes carry
-  editable `data` and canvas positions; edges are DERIVED from node types,
-  never stored — there is no way to wire a graph that compiles to an
-  invalid pipeline shape.
-
-  `to_spec/2` compiles the graph to the SweepSpec map that
-  `bin/sweep_spec.py` validates and `bin/campaigns.py create-campaign`
-  freezes; `from_spec/1` loads any existing spec (templates, stored
-  campaigns) back onto the canvas. Round-tripping an example config
-  through from_spec |> to_spec is covered by tests.
-  """
+  @moduledoc "Typed node graph for /designer (corpus* → intake → lens*/human → rounds → validation → publish); edges are derived from node types, never stored. `to_spec/2` compiles to the SweepSpec `bin/sweep_spec.py` validates, `from_spec/1` loads one back."
 
   @lens_x 432
   @col_x %{corpus: 20, intake: 226, rounds: 638, validation: 844, publish: 1050}
@@ -97,8 +82,6 @@ defmodule TournamentUi.SweepGraph do
       ]
   end
 
-  # The runner node always exists on the canvas; driver "manual" means no
-  # runner section in the compiled spec (humans/ad-hoc agents drive the CLI).
   defp runner_node(nil),
     do:
       node("runner", :runner, @col_x.rounds, @top + 210, %{

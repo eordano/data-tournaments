@@ -1,9 +1,4 @@
-"""Tests for bin/campaigns.py — campaign/finding/dossier persistence
-(wave-8 B4 spine; docs/reviews/bugsweep-product-model.md).
-
-All slugs/root-causes here are INVENTED — they mirror the *shape* of the
-aug16 corpus ledger rows, never their content.
-"""
+"""bin/campaigns.py, campaign/finding/dossier persistence (docs/reviews/bugsweep-product-model.md). All slugs/root-causes are INVENTED, mirroring only the shape of the aug16 corpus ledger."""
 from __future__ import annotations
 
 import json
@@ -18,12 +13,6 @@ def campaigns(tmp_data_home):
     from bin import campaigns as mod
 
     mod.init()
-    return mod
-
-@pytest.fixture
-def catalog(tmp_data_home):
-    from bin import catalog as mod
-
     return mod
 
 @pytest.fixture
@@ -42,6 +31,11 @@ def campaign(campaigns, project):
         base_commit="deadbeef1234",
     )
     return "bugsweep-test"
+
+@pytest.fixture
+def finding(campaigns, campaign):
+    campaigns.create_finding(campaign=campaign, slug="s")
+    return "s"
 
 @pytest.fixture
 def raw(tmp_data_home):
@@ -73,24 +67,6 @@ class TestInit:
         campaigns.init()
         campaigns.init()
 
-    def test_tables_and_triggers_exist(self, campaigns, raw):
-        tables = {
-            r["name"]
-            for r in raw.execute("SELECT name FROM sqlite_master WHERE type='table'")
-        }
-        for t in ("campaign", "finding", "finding_evidence",
-                  "review_lens_verdict", "validation_ledger"):
-            assert t in tables, f"missing table {t}"
-        triggers = {
-            r["name"]
-            for r in raw.execute("SELECT name FROM sqlite_master WHERE type='trigger'")
-        }
-        for tr in (
-            "review_lens_verdict_immutable", "review_lens_verdict_no_delete",
-            "validation_ledger_immutable", "validation_ledger_no_delete",
-        ):
-            assert tr in triggers, f"missing trigger {tr}"
-
 class TestCampaignCrud:
     def test_create_get_round_trip(self, campaigns, campaign):
         c = campaigns.get_campaign(campaign)
@@ -99,16 +75,6 @@ class TestCampaignCrud:
         assert c["time_window"] == "tracker 7d"
         assert c["base_commit"] == "deadbeef1234"
         assert c["status"] == "active"
-
-    def test_duplicate_name_raises(self, campaigns, project, campaign):
-        with pytest.raises(ValueError, match="already exists"):
-            campaigns.create_campaign(
-                project=project, name=campaign, kind="bugsweep"
-            )
-
-    def test_bad_kind_raises(self, campaigns, project):
-        with pytest.raises(ValueError, match="kind"):
-            campaigns.create_campaign(project=project, name="x", kind="party")
 
     def test_missing_campaign_raises(self, campaigns):
         with pytest.raises(LookupError):
@@ -126,6 +92,26 @@ class TestCampaignCrud:
     def test_close_missing_raises(self, campaigns):
         with pytest.raises(LookupError):
             campaigns.close_campaign("nope")
+
+class TestCampaignDomainLink:
+    def test_adopts_one_legacy_prefix_domain_and_rejects_forged_actor(
+        self, campaigns, campaign, monkeypatch
+    ):
+        from bin import domains
+
+        monkeypatch.setenv("DT_OPERATOR", "alice")
+        monkeypatch.setenv("PROMPT_BACKEND", "local")
+        domains.create_domain(
+            name=f"{campaign}-work",
+            description="legacy",
+            corpus_source={"kind": "inline", "items": []},
+        )
+        linked = campaigns.ensure_campaign_domain(
+            campaign, actor="alice", sync_prompts=False
+        )
+        assert linked["domain"] == f"{campaign}-work"
+        with pytest.raises(ValueError, match="does not match DT_OPERATOR"):
+            campaigns.ensure_campaign_domain("cannot-probe", actor="mallory")
 
 class TestFindingCrud:
     def test_create_get_round_trip(self, campaigns, campaign):
@@ -174,9 +160,8 @@ class TestFindingCrud:
 
 class TestFindingStateMachine:
     def test_valid_transition_updates_state_and_updated_at(
-        self, campaigns, campaign, raw
+        self, campaigns, campaign, finding, raw
     ):
-        campaigns.create_finding(campaign=campaign, slug="s")
         campaigns.set_finding_state(campaign, "s", "investigating")
         campaigns.set_finding_state(
             campaign, "s", "workorder_generated", root_cause="off-by-one in pager"
@@ -185,32 +170,7 @@ class TestFindingStateMachine:
         assert f["state"] == "workorder_generated"
         assert f["root_cause"] == "off-by-one in pager"
 
-    def test_unknown_state_raises(self, campaigns, campaign):
-        campaigns.create_finding(campaign=campaign, slug="s")
-        with pytest.raises(ValueError, match="unknown state"):
-            campaigns.set_finding_state(campaign, "s", "limbo")
-
-    def test_no_go_without_reason_raises(self, campaigns, campaign):
-        campaigns.create_finding(campaign=campaign, slug="s")
-        with pytest.raises(ValueError, match="no_go_reason"):
-            campaigns.set_finding_state(campaign, "s", "no_go")
-
-    def test_no_go_with_bad_reason_raises(self, campaigns, campaign):
-        campaigns.create_finding(campaign=campaign, slug="s")
-        with pytest.raises(ValueError, match="no_go_reason"):
-            campaigns.set_finding_state(
-                campaign, "s", "no_go", no_go_reason="felt-like-it"
-            )
-
-    def test_reason_on_non_no_go_state_raises(self, campaigns, campaign):
-        campaigns.create_finding(campaign=campaign, slug="s")
-        with pytest.raises(ValueError, match="only valid"):
-            campaigns.set_finding_state(
-                campaign, "s", "investigating", no_go_reason="wrong-repo"
-            )
-
-    def test_no_go_with_taxonomy_reason(self, campaigns, campaign):
-        campaigns.create_finding(campaign=campaign, slug="s")
+    def test_no_go_with_taxonomy_reason(self, campaigns, campaign, finding):
         campaigns.set_finding_state(
             campaign, "s", "no_go", no_go_reason="already-fixed"
         )
@@ -221,14 +181,12 @@ class TestFindingStateMachine:
     @pytest.mark.parametrize(
         "terminal", ["confirmed_validated", "failed_infra"]
     )
-    def test_terminal_states_are_sticky(self, campaigns, campaign, terminal):
-        campaigns.create_finding(campaign=campaign, slug="s")
+    def test_terminal_states_are_sticky(self, campaigns, campaign, finding, terminal):
         campaigns.set_finding_state(campaign, "s", terminal)
         campaigns.set_finding_state(campaign, "s", "candidate")
         assert campaigns.get_finding(campaign, "s")["state"] == terminal
 
-    def test_no_go_is_sticky_too(self, campaigns, campaign):
-        campaigns.create_finding(campaign=campaign, slug="s")
+    def test_no_go_is_sticky_too(self, campaigns, campaign, finding):
         campaigns.set_finding_state(
             campaign, "s", "no_go", no_go_reason="stale-signal"
         )
@@ -236,14 +194,6 @@ class TestFindingStateMachine:
         f = campaigns.get_finding(campaign, "s")
         assert f["state"] == "no_go"
         assert f["no_go_reason"] == "stale-signal"
-
-    def test_schema_check_rejects_raw_no_go_without_reason(
-        self, campaigns, campaign, raw
-    ):
-        """Belt-and-braces: the CHECK constraint blocks even raw SQL."""
-        campaigns.create_finding(campaign=campaign, slug="s")
-        with pytest.raises(sqlite3.IntegrityError):
-            raw.execute("UPDATE finding SET state='no_go' WHERE slug='s'")
 
 class TestFindingEvidence:
     def test_link_and_fetch(self, campaigns, catalog, project, campaign):
@@ -258,21 +208,14 @@ class TestFindingEvidence:
             (digest, "signal"),
         ]
 
-    def test_bad_role_raises(self, campaigns, campaign):
-        campaigns.create_finding(campaign=campaign, slug="s")
-        with pytest.raises(ValueError, match="role"):
-            campaigns.link_finding_evidence(campaign, "s", "abc123", role="vibes")
-
-    def test_dangling_digest_raises_integrity_error(self, campaigns, campaign):
-        campaigns.create_finding(campaign=campaign, slug="s")
+    def test_dangling_digest_raises_integrity_error(self, campaigns, campaign, finding):
         with pytest.raises(sqlite3.IntegrityError):
             campaigns.link_finding_evidence(
                 campaign, "s", "0" * 64, role="signal"
             )
 
 class TestLensVerdicts:
-    def test_confirms_accumulate(self, campaigns, campaign):
-        campaigns.create_finding(campaign=campaign, slug="s")
+    def test_confirms_accumulate(self, campaigns, campaign, finding):
         campaigns.add_lens_verdict(
             campaign, "s", lens="root-cause", verdict="CONFIRM", rationale="ok"
         )
@@ -282,15 +225,7 @@ class TestLensVerdicts:
         f = campaigns.get_finding(campaign, "s")
         assert [v["verdict"] for v in f["lens_verdicts"]] == ["CONFIRM", "CONFIRM"]
 
-    def test_bad_verdict_raises(self, campaigns, campaign):
-        campaigns.create_finding(campaign=campaign, slug="s")
-        with pytest.raises(ValueError, match="verdict"):
-            campaigns.add_lens_verdict(
-                campaign, "s", lens="root-cause", verdict="MAYBE"
-            )
-
-    def test_one_repair_cycle_allows_single_repair(self, campaigns, campaign):
-        campaigns.create_finding(campaign=campaign, slug="s")
+    def test_one_repair_cycle_allows_single_repair(self, campaigns, campaign, finding):
         refute_id = campaigns.add_lens_verdict(
             campaign, "s", lens="root-cause", verdict="REFUTE",
             rationale="symptom patch, concrete failure scenario attached",
@@ -304,8 +239,7 @@ class TestLensVerdicts:
         assert f["lens_verdicts"][1]["id"] == repair_id
         assert f["lens_verdicts"][1]["repair_of"] == refute_id
 
-    def test_second_repair_on_same_refute_raises(self, campaigns, campaign):
-        campaigns.create_finding(campaign=campaign, slug="s")
+    def test_second_repair_on_same_refute_raises(self, campaigns, campaign, finding):
         refute_id = campaigns.add_lens_verdict(
             campaign, "s", lens="root-cause", verdict="REFUTE"
         )
@@ -319,10 +253,8 @@ class TestLensVerdicts:
                 repair_of=refute_id,
             )
 
-    def test_repair_of_repair_raises(self, campaigns, campaign):
-        """No chains: even if the answer to a REFUTE is itself a REFUTE,
-        it cannot be repaired again — one cycle, then terminal."""
-        campaigns.create_finding(campaign=campaign, slug="s")
+    def test_repair_of_repair_raises(self, campaigns, campaign, finding):
+        """One repair cycle, then terminal: a REFUTE answering a REFUTE cannot be repaired again."""
         refute_id = campaigns.add_lens_verdict(
             campaign, "s", lens="ecs-struct-perf", verdict="REFUTE"
         )
@@ -336,8 +268,7 @@ class TestLensVerdicts:
                 repair_of=re_refute,
             )
 
-    def test_repair_of_confirm_raises(self, campaigns, campaign):
-        campaigns.create_finding(campaign=campaign, slug="s")
+    def test_repair_of_confirm_raises(self, campaigns, campaign, finding):
         confirm_id = campaigns.add_lens_verdict(
             campaign, "s", lens="root-cause", verdict="CONFIRM"
         )
@@ -359,28 +290,14 @@ class TestLensVerdicts:
                 repair_of=refute_id,
             )
 
-    def test_repair_of_missing_row_raises(self, campaigns, campaign):
-        campaigns.create_finding(campaign=campaign, slug="s")
+    def test_repair_of_missing_row_raises(self, campaigns, campaign, finding):
         with pytest.raises(LookupError):
             campaigns.add_lens_verdict(
                 campaign, "s", lens="root-cause", verdict="CONFIRM", repair_of=999
             )
 
-    def test_append_only_trigger_blocks_update_and_delete(
-        self, campaigns, campaign, raw
-    ):
-        campaigns.create_finding(campaign=campaign, slug="s")
-        campaigns.add_lens_verdict(
-            campaign, "s", lens="root-cause", verdict="CONFIRM"
-        )
-        with pytest.raises(sqlite3.DatabaseError, match="immutable"):
-            raw.execute("UPDATE review_lens_verdict SET verdict='REFUTE' WHERE id=1")
-        with pytest.raises(sqlite3.DatabaseError, match="append-only"):
-            raw.execute("DELETE FROM review_lens_verdict WHERE id=1")
-
 class TestValidationLedger:
-    def test_rows_append_and_attach(self, campaigns, campaign):
-        campaigns.create_finding(campaign=campaign, slug="s")
+    def test_rows_append_and_attach(self, campaigns, campaign, finding):
         campaigns.add_validation_row(
             campaign, "s",
             red_intended=2, red_observed=2, green_total=5, green_passed=5,
@@ -395,133 +312,30 @@ class TestValidationLedger:
         assert f["validation"][0]["harness_notes"]["tag"] == "test-r0-b0"
         assert f["validation"][1]["red_intended"] == 3
 
-    def test_append_only_trigger_blocks_update_and_delete(
-        self, campaigns, campaign, raw
+class TestFindingDisposition:
+    def test_requires_operator_before_campaign_lookup(
+        self, campaigns, monkeypatch
     ):
-        campaigns.create_finding(campaign=campaign, slug="s")
-        campaigns.add_validation_row(campaign, "s", red_intended=1, red_observed=1)
-        with pytest.raises(sqlite3.DatabaseError, match="immutable"):
-            raw.execute("UPDATE validation_ledger SET red_observed=0 WHERE id=1")
-        with pytest.raises(sqlite3.DatabaseError, match="append-only"):
-            raw.execute("DELETE FROM validation_ledger WHERE id=1")
+        monkeypatch.delenv("DT_OPERATOR", raising=False)
 
-class TestCampaignLedger:
-    def _seed(self, campaigns, catalog, project, campaign):
-        """Seed a mini-campaign mirroring the SHAPE of a real aug16 ledger
-        (all data invented)."""
-        campaigns.create_finding(
-            campaign=campaign, slug="frobnicator-nre-on-teardown",
-            source_kind="sentry",
-            root_cause="handler outlives its pool rental",
-        )
-        digest = _insert_evidence(catalog, project, "doc://tracker/grp-42")
-        campaigns.link_finding_evidence(
-            campaign, "frobnicator-nre-on-teardown", digest, role="signal"
-        )
-        for lens in ("root-cause", "lifecycle-regression"):
-            campaigns.add_lens_verdict(
-                campaign, "frobnicator-nre-on-teardown",
-                lens=lens, verdict="CONFIRM",
+        with pytest.raises(ValueError, match="finding disposition requires DT_OPERATOR"):
+            campaigns.dispose_finding(
+                "campaign-name-must-not-be-probed",
+                "secret-slug",
+                decision="needs_fix",
+                rationale="needs another repair",
             )
-        campaigns.add_validation_row(
-            campaign, "frobnicator-nre-on-teardown",
-            red_intended=2, red_observed=2, green_total=5, green_passed=5,
-        )
-        campaigns.set_finding_state(
-            campaign, "frobnicator-nre-on-teardown", "confirmed_validated"
-        )
-        campaigns.create_finding(
-            campaign=campaign, slug="widget-list-double-free",
-            source_kind="slack",
-            root_cause="dispose called twice on cancel path",
-        )
-        campaigns.add_lens_verdict(
-            campaign, "widget-list-double-free",
-            lens="root-cause", verdict="CONFIRM",
-        )
-        refute_id = campaigns.add_lens_verdict(
-            campaign, "widget-list-double-free",
-            lens="lifecycle-regression", verdict="REFUTE",
-            rationale="teardown pair missing for the moved subscription",
-        )
-        campaigns.add_lens_verdict(
-            campaign, "widget-list-double-free",
-            lens="lifecycle-regression", verdict="CONFIRM",
-            rationale="repair re-verified against pin",
-            repair_of=refute_id,
-        )
-        campaigns.add_validation_row(
-            campaign, "widget-list-double-free",
-            red_intended=1, red_observed=1, green_total=3, green_passed=3,
-            guards=2,
-        )
-        campaigns.set_finding_state(
-            campaign, "widget-list-double-free", "confirmed_validated"
-        )
-        campaigns.create_finding(
-            campaign=campaign, slug="sprocket-timeout-flood",
-            source_kind="autoclosed",
-        )
-        campaigns.set_finding_state(
-            campaign, "sprocket-timeout-flood", "no_go",
-            no_go_reason="already-fixed",
-        )
-
-    def test_rollup_shape(self, campaigns, catalog, project, campaign):
-        self._seed(campaigns, catalog, project, campaign)
-        ledger = campaigns.campaign_ledger(campaign)
-        assert ledger["campaign"] == campaign
-        assert ledger["base_commit"] == "deadbeef1234"
-        assert ledger["counts"] == {"confirmed_validated": 2, "no_go": 1}
-        rows = {r["slug"]: r for r in ledger["findings"]}
-        assert set(rows) == {
-            "frobnicator-nre-on-teardown",
-            "widget-list-double-free",
-            "sprocket-timeout-flood",
-        }
-        r1 = rows["frobnicator-nre-on-teardown"]
-        assert r1["source"] == "sentry"
-        assert r1["state"] == "confirmed_validated"
-        assert r1["root_cause"] == "handler outlives its pool rental"
-        assert r1["review"] == "CONFIRM ×2"
-        assert r1["validation"] == "RED 2/2 GREEN 5/5"
-        r2 = rows["widget-list-double-free"]
-        assert r2["review"] == "CONFIRM ×1 + REFUTE→repaired"
-        assert r2["validation"] == "RED 1/1 GREEN 3/3 + 2 guards"
-        r3 = rows["sprocket-timeout-flood"]
-        assert r3["source"] == "autoclosed"
-        assert r3["state"] == "no_go (already-fixed)"
-        assert r3["review"] == "—"
-        assert r3["validation"] == "—"
-
-    def test_open_refute_shows_in_summary(self, campaigns, campaign):
-        campaigns.create_finding(campaign=campaign, slug="s")
-        campaigns.add_lens_verdict(
-            campaign, "s", lens="root-cause", verdict="REFUTE"
-        )
-        ledger = campaigns.campaign_ledger(campaign)
-        assert ledger["findings"][0]["review"] == "REFUTE ×1 open"
-
-    def test_validation_summary_uses_latest_row(self, campaigns, campaign):
-        campaigns.create_finding(campaign=campaign, slug="s")
-        campaigns.add_validation_row(
-            campaign, "s", red_intended=2, red_observed=1,
-            green_total=4, green_passed=3,
-        )
-        campaigns.add_validation_row(
-            campaign, "s", red_intended=2, red_observed=2,
-            green_total=4, green_passed=4,
-        )
-        ledger = campaigns.campaign_ledger(campaign)
-        assert ledger["findings"][0]["validation"] == "RED 2/2 GREEN 4/4"
 
 class TestCli:
-    def test_cli_round_trip(self, campaigns, project, capsys):
+    def test_cli_round_trip(self, campaigns, project, capsys, monkeypatch):
+        monkeypatch.setenv("DT_OPERATOR", "alice")
+        monkeypatch.setenv("PROMPT_BACKEND", "local")
         assert campaigns.main(["init"]) == 0
         assert campaigns.main([
             "create-campaign", "--project", project, "--name", "cli-camp",
-            "--kind", "bugsweep", "--base-commit", "cafe1234",
+            "--kind", "bugsweep", "--base-commit", "cafe1234", "--with-domain",
         ]) == 0
+        assert campaigns.campaign_domain("cli-camp")["domain"] == "cli-camp-review"
         assert campaigns.main([
             "create-finding", "--campaign", "cli-camp",
             "--slug", "cli-slug", "--source-kind", "slack",

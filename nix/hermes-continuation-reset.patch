@@ -1,0 +1,43 @@
+--- a/agent/turn_tool_round.py
++++ b/agent/turn_tool_round.py
+@@ -40,6 +40,8 @@ class ToolRoundVerdict:
+     _turn_exit_reason: Any
+     truncated_tool_call_retries: Any
+     current_turn_user_idx: Any
++    length_continue_retries: int
++    truncated_response_parts: Any
+     result: Optional[dict[str, Any]] = None
+ 
+ 
+@@ -49,6 +51,7 @@ def run_tool_round(
+     system_message: Any, active_system_prompt: Any, compression_attempts: Any,
+     max_compression_attempts: Any, final_response: Any, failed: Any, _turn_exit_reason: Any,
+     truncated_tool_call_retries: Any, current_turn_user_idx: Any,
++    length_continue_retries: int = 0, truncated_response_parts: Any = None,
+ ) -> ToolRoundVerdict:
+     """Execute one tool round in the exact original order. Persist-before-execute is a
+     durability invariant: resume must see the executed block if a destructive tool restarts
+@@ -62,7 +65,9 @@ def run_tool_round(
+             active_system_prompt=active_system_prompt, compression_attempts=compression_attempts,
+             final_response=final_response, failed=failed, _turn_exit_reason=_turn_exit_reason,
+             truncated_tool_call_retries=truncated_tool_call_retries,
+-            current_turn_user_idx=current_turn_user_idx, result=result,
++            current_turn_user_idx=current_turn_user_idx,
++            length_continue_retries=length_continue_retries,
++            truncated_response_parts=truncated_response_parts, result=result,
+         )
+ 
+     if not agent.quiet_mode:
+@@ -191,6 +196,12 @@ def run_tool_round(
+ 
+     # Reset per-turn retry counters so one truncation can't poison the turn.
+     truncated_tool_call_retries = 0
++    # A completed, persisted tool round ends this response continuation chain.
++    # Independent later truncations must not consume its retry budget or append
++    # these old text fragments to an unrelated final response. Keep transcript
++    # metadata intact so synthetic continuation nudges remain distinguishable.
++    length_continue_retries = 0
++    truncated_response_parts = []
+     # Defer the paragraph break: _fire_stream_delta() prepends one "\n\n" when real
+     # text arrives, so tool iterations don't stack blank lines.
+     agent._stream_needs_break = True

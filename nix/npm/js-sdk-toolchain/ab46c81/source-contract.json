@@ -1,0 +1,305 @@
+{
+  "schema_version": 2,
+  "source_revision": "ab46c8191eddd44d23a8e01bdf5fc7d7b7141986",
+  "generator": {
+    "node_version": "24.21.0",
+    "npm_version": "11.19.0",
+    "registry_origin": "https://registry.npmjs.org"
+  },
+  "documents": [
+    {
+      "path": ".syncpackrc.json",
+      "sha256": "53c316051ff356405710eda3dce1de17fceca627f1b2919635d95228b02c2fd1"
+    },
+    {
+      "path": "Makefile",
+      "sha256": "97dd5c878ff9b6973e5573f559c5ecbb5000d8da078b7e856ba803bd85e57048"
+    },
+    {
+      "path": "jest.config.js",
+      "sha256": "e13683991a6353a56824bb554e8d6f48e73e2f22ed3c0c878a4b399c235a0088"
+    },
+    {
+      "path": "package-lock.json",
+      "sha256": "6736de1826b8f10823e873f071e1751e4a2e954f8074434fc303f5da5953e155"
+    },
+    {
+      "path": "package.json",
+      "sha256": "6436bfc5d8cd1bb419d0e784ab9b358ca385e1baa2d7db8b432c2c8c70d0d41e"
+    },
+    {
+      "path": "packages/@dcl/ecs/package-lock.json",
+      "sha256": "4b74c564d43a8641d15ef80bad59294b0dc160998ea8057c984ab03b00db016a"
+    },
+    {
+      "path": "packages/@dcl/ecs/package.json",
+      "sha256": "8dd3eb84d0137a60dc36724ebeccd7044a7384c329ec1238cf3d7cefde650fc7"
+    },
+    {
+      "path": "packages/@dcl/js-runtime/package.json",
+      "sha256": "bba6d5d290bae8428bc5f0bfac6f9fb682a6672ec96f7878aaa733965034b73c"
+    },
+    {
+      "path": "packages/@dcl/playground-assets/package.json",
+      "sha256": "187324380a5c21eeb028df917100f458b9ce17706ce6b258fd12fafd26a4538b"
+    },
+    {
+      "path": "packages/@dcl/react-ecs/package-lock.json",
+      "sha256": "a8ad8ec0e263452ef4f053b600350551907424186bbed13dfa1349b836f206f6"
+    },
+    {
+      "path": "packages/@dcl/react-ecs/package.json",
+      "sha256": "a89a62cbde48a729445af8e1f10f805069fb90d43d8c70aadbf425a06a8840b6"
+    },
+    {
+      "path": "packages/@dcl/sdk-commands/package-lock.json",
+      "sha256": "0925a69eec66970562fb101cf4476b5895a74cba91ad2383431de11d346e4e2b"
+    },
+    {
+      "path": "packages/@dcl/sdk-commands/package.json",
+      "sha256": "e4ee8bfee78ca9ca18b68e69f9507f1bdf0747421a1a50032194c460df904f34"
+    },
+    {
+      "path": "packages/@dcl/sdk/package.json",
+      "sha256": "c4b0b58dd12dbaed9563564239d6fd90954c8a95aca5578c6206b7cd9403af58"
+    },
+    {
+      "path": "scripts/build.spec.ts",
+      "sha256": "f997dafc0e5e69d6991ad936dddefc5bdf791ec990b511c4ae6d836828e0eddb"
+    },
+    {
+      "path": "scripts/common.ts",
+      "sha256": "7140b4e0559da517983988009fa37ef85ed01dc8f48bbbb05805d746405821c5"
+    },
+    {
+      "path": "scripts/helpers.ts",
+      "sha256": "92e5855c6078a35d7b47150c4338099d1f4c48c601141c4d336f14dc751369a0"
+    },
+    {
+      "path": "scripts/protocol-buffer-generation/componentSchemaTemplate.ts",
+      "sha256": "62c4196db382a5c48f3bce6a5a8785694efa7176d9df868f2aa3cd64386d79ad"
+    },
+    {
+      "path": "scripts/protocol-buffer-generation/generateComponent.ts",
+      "sha256": "ee1b5aa514ec9a0f60996d4222aeeeb466f4d873f768700d94e026c381e9f5c4"
+    },
+    {
+      "path": "scripts/protocol-buffer-generation/generateExportedTypes.ts",
+      "sha256": "ea8dd7d696be7cc77f6ebbd987cc1f632244203705a761b8df0e7751990e5752"
+    },
+    {
+      "path": "scripts/protocol-buffer-generation/generateIndex.ts",
+      "sha256": "75b9ef3865ba8f2ee4ebbe09fcd23b1ebd6f5210b9aeabd17a4302ccae434704"
+    },
+    {
+      "path": "scripts/protocol-buffer-generation/generateProtocolBuffer.ts",
+      "sha256": "f8246cb2c7be256a76bb32fc85da7846ff7b5fd0743675d9f78ccdf45e3536fb"
+    },
+    {
+      "path": "scripts/protocol-buffer-generation/generateProtocolTypes.ts",
+      "sha256": "93fab967150538902fb85817dedf5906f02dfaf98479c6f7dd35e02cfb3aead4"
+    },
+    {
+      "path": "scripts/protocol-buffer-generation/index.ts",
+      "sha256": "fae145ff828080fe6b56ad5ecb918528a81145ddd171d868ea300cb73111a2b6"
+    },
+    {
+      "path": "scripts/protocol-buffer-generation/protoConst.ts",
+      "sha256": "0410ae922252832721e641c1a5c3b15acd63eec9b03214f38c25fb80fc69ccbb"
+    },
+    {
+      "path": "scripts/rpc-api-generation/index.ts",
+      "sha256": "d5d161f98d197d58d96026c33352edbaf0375f4cea97c646915e188021a4496e"
+    },
+    {
+      "path": "scripts/rpc-api-generation/src/tsconfig.module.json",
+      "sha256": "309973e7d880c298d5e1f6d90f5d318ddc1c6245654d47132511a8d599776966"
+    },
+    {
+      "path": "scripts/utils/compareFolder.ts",
+      "sha256": "202188f8b63ce487ae25734f19f83566dc66661a70f9106e108db85793d4e4cc"
+    },
+    {
+      "path": "scripts/utils/getFilePathsSync.ts",
+      "sha256": "d4e1e7b8b67cef295fd02497152683bef2dcf1173ec12db002d54a835f8f3cd8"
+    },
+    {
+      "path": "scripts/utils/shellCommand.ts",
+      "sha256": "76e3f06598a9cc5d59f099c1c71fe0ba73cf6d9abee99034fa0d82300b476e43"
+    },
+    {
+      "path": "scripts/utils/snakeToPascal.ts",
+      "sha256": "21af5a86c386cd8ed00768978ab923f12a4d8539150dc670c792f4d657bf0b86"
+    },
+    {
+      "path": "scripts/utils/stringParser.ts",
+      "sha256": "daa31093037724cd9e2632e44a1796bd585fccc7f9d897a61d2da3732bc999bd"
+    },
+    {
+      "path": "test/ecs/setup.ts",
+      "sha256": "c7515c5146d124f00e1fb370e7f290996e611e76d7a9db9a4ae5451243c500a4"
+    },
+    {
+      "path": "test/build-ecs/fixtures/dcl-test-lib-integration/package.json",
+      "sha256": "344d65ffcb480b192bd76d9577ad0b2d768906039c862fd739619a07b1543fcc"
+    },
+    {
+      "path": "test/build-ecs/fixtures/ecs7-composite/package.json",
+      "sha256": "8195fbbc2757aa5670b836d0685721911e99ebcf464051511333437c5045ef62"
+    },
+    {
+      "path": "test/build-ecs/fixtures/ecs7-scene/package.json",
+      "sha256": "5a5b52362c362f9f776d5fc35498c3a7843d8b57758ea0c75efced3bfcf5c566"
+    },
+    {
+      "path": "test/build-ecs/fixtures/ecs7-ui-ethereum/package.json",
+      "sha256": "fd7828c1dcbb878c34b402747c54701c8a5cc27bf03fbd089c71e91cf952562e"
+    },
+    {
+      "path": "test/build-ecs/fixtures/sdk7-humming-birds-sync/package.json",
+      "sha256": "c6b1792d2637b30f4065f8083ef5c13e52c4b006a7414dc99aaaa0b83e5f03bb"
+    },
+    {
+      "path": "test/build-ecs/fixtures/sdk7-smart-wearable/package.json",
+      "sha256": "5a5b52362c362f9f776d5fc35498c3a7843d8b57758ea0c75efced3bfcf5c566"
+    },
+    {
+      "path": "test/build-ecs/fixtures/side-effect-free-build/package.json",
+      "sha256": "1228a06bc85470c483b1c1862e9ebdee93b7b7959557d86a075ad61cd7545dc7"
+    },
+    {
+      "path": "test/build-ecs/fixtures/simple-scene/package.json",
+      "sha256": "f7526765b3357101eaaac89eace4065e1ebe123b287d5fd1c78eeff582a7f497"
+    },
+    {
+      "path": "test/build-ecs/fixtures/simple-scene-with-bundled/package.json",
+      "sha256": "f8741687ac6241a875f5007d861934ebd9ab2507fef4b3a737060e4e11f2c15b"
+    },
+    {
+      "path": "test/build-ecs/fixtures/simple-scene-with-library/package.json",
+      "sha256": "f8741687ac6241a875f5007d861934ebd9ab2507fef4b3a737060e4e11f2c15b"
+    },
+    {
+      "path": "test/snapshots/package.json",
+      "sha256": "64acdfcb771b7070afcab7dec3939bf84cd3663e5b3109a94f2e2ecc49dcb23b"
+    },
+    {
+      "path": "test/snapshots/package-lock.json",
+      "sha256": "23f98fc5faaa8469a4c0ce5a1266db4c02ae14d0396b955c6ea2cec6939694cd"
+    }
+  ],
+  "flows": [
+    {
+      "id": "ecs",
+      "path": "packages/@dcl/ecs",
+      "manifest": "packages/@dcl/ecs/package.json",
+      "source_lock": "packages/@dcl/ecs/package-lock.json",
+      "enriched_lock": "locks/ecs.package-lock.json"
+    },
+    {
+      "id": "react-ecs",
+      "path": "packages/@dcl/react-ecs",
+      "manifest": "packages/@dcl/react-ecs/package.json",
+      "source_lock": "packages/@dcl/react-ecs/package-lock.json",
+      "enriched_lock": "locks/react-ecs.package-lock.json"
+    },
+    {
+      "id": "sdk-commands",
+      "path": "packages/@dcl/sdk-commands",
+      "manifest": "packages/@dcl/sdk-commands/package.json",
+      "source_lock": "packages/@dcl/sdk-commands/package-lock.json",
+      "enriched_lock": "locks/sdk-commands.package-lock.json"
+    },
+    {
+      "id": "sdk",
+      "path": "packages/@dcl/sdk",
+      "manifest": "packages/@dcl/sdk/package.json",
+      "source_lock": null,
+      "enriched_lock": "locks/sdk.package-lock.json"
+    },
+    {
+      "id": "playground-assets",
+      "path": "packages/@dcl/playground-assets",
+      "manifest": "packages/@dcl/playground-assets/package.json",
+      "source_lock": null,
+      "enriched_lock": "locks/playground-assets.package-lock.json"
+    },
+    {
+      "id": "dcl-test-lib-integration",
+      "path": "test/build-ecs/fixtures/dcl-test-lib-integration",
+      "manifest": "test/build-ecs/fixtures/dcl-test-lib-integration/package.json",
+      "source_lock": null,
+      "enriched_lock": "fixture-locks/dcl-test-lib-integration.package-lock.json"
+    },
+    {
+      "id": "ecs7-composite",
+      "path": "test/build-ecs/fixtures/ecs7-composite",
+      "manifest": "test/build-ecs/fixtures/ecs7-composite/package.json",
+      "source_lock": null,
+      "enriched_lock": "fixture-locks/ecs7-composite.package-lock.json"
+    },
+    {
+      "id": "ecs7-scene",
+      "path": "test/build-ecs/fixtures/ecs7-scene",
+      "manifest": "test/build-ecs/fixtures/ecs7-scene/package.json",
+      "source_lock": null,
+      "enriched_lock": "fixture-locks/ecs7-scene.package-lock.json"
+    },
+    {
+      "id": "ecs7-ui-ethereum",
+      "path": "test/build-ecs/fixtures/ecs7-ui-ethereum",
+      "manifest": "test/build-ecs/fixtures/ecs7-ui-ethereum/package.json",
+      "source_lock": null,
+      "enriched_lock": "fixture-locks/ecs7-ui-ethereum.package-lock.json"
+    },
+    {
+      "id": "sdk7-humming-birds-sync",
+      "path": "test/build-ecs/fixtures/sdk7-humming-birds-sync",
+      "manifest": "test/build-ecs/fixtures/sdk7-humming-birds-sync/package.json",
+      "source_lock": null,
+      "enriched_lock": "fixture-locks/sdk7-humming-birds-sync.package-lock.json"
+    },
+    {
+      "id": "sdk7-smart-wearable",
+      "path": "test/build-ecs/fixtures/sdk7-smart-wearable",
+      "manifest": "test/build-ecs/fixtures/sdk7-smart-wearable/package.json",
+      "source_lock": null,
+      "enriched_lock": "fixture-locks/sdk7-smart-wearable.package-lock.json"
+    },
+    {
+      "id": "side-effect-free-build",
+      "path": "test/build-ecs/fixtures/side-effect-free-build",
+      "manifest": "test/build-ecs/fixtures/side-effect-free-build/package.json",
+      "source_lock": null,
+      "enriched_lock": "fixture-locks/side-effect-free-build.package-lock.json"
+    },
+    {
+      "id": "simple-scene",
+      "path": "test/build-ecs/fixtures/simple-scene",
+      "manifest": "test/build-ecs/fixtures/simple-scene/package.json",
+      "source_lock": null,
+      "enriched_lock": "fixture-locks/simple-scene.package-lock.json"
+    },
+    {
+      "id": "simple-scene-with-bundled",
+      "path": "test/build-ecs/fixtures/simple-scene-with-bundled",
+      "manifest": "test/build-ecs/fixtures/simple-scene-with-bundled/package.json",
+      "source_lock": null,
+      "enriched_lock": "fixture-locks/simple-scene-with-bundled.package-lock.json"
+    },
+    {
+      "id": "simple-scene-with-library",
+      "path": "test/build-ecs/fixtures/simple-scene-with-library",
+      "manifest": "test/build-ecs/fixtures/simple-scene-with-library/package.json",
+      "source_lock": null,
+      "enriched_lock": "fixture-locks/simple-scene-with-library.package-lock.json"
+    },
+    {
+      "id": "snapshots",
+      "path": "test/snapshots",
+      "manifest": "test/snapshots/package.json",
+      "source_lock": "test/snapshots/package-lock.json",
+      "enriched_lock": "fixture-locks/snapshots.package-lock.json"
+    }
+  ]
+}

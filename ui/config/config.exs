@@ -1,14 +1,18 @@
-# This file is responsible for configuring your application
-# and its dependencies with the aid of the Config module.
-#
-# This configuration file is loaded before any dependency and
-# is restricted to this project.
-
-# General application configuration
 import Config
 
 config :tournament_ui,
   generators: [timestamp_type: :utc_datetime]
+
+config :tournament_ui, :oidc,
+  issuer: "https://auth.example.com/realms/master",
+  client_id: "data-tournaments",
+  client_secret: "development-only-not-a-real-secret",
+  session_ttl_seconds: 43_200,
+  end_session_endpoint:
+    "https://auth.example.com/realms/master/protocol/openid-connect/logout",
+  legacy_actor_mappings: %{}
+
+config :tournament_ui, :secure_session_cookie, false
 
 # Release-workflow client used to deliver approval/rejection Signals
 # (TournamentUi.Approvals). Deployments whose system python3 lacks the
@@ -18,7 +22,6 @@ config :tournament_ui,
 config :tournament_ui,
   release_client_cmd: "python3 -m bin.release_workflow.client"
 
-# Configure the endpoint
 config :tournament_ui, TournamentUiWeb.Endpoint,
   url: [host: "localhost"],
   adapter: Bandit.PhoenixAdapter,
@@ -29,7 +32,6 @@ config :tournament_ui, TournamentUiWeb.Endpoint,
   pubsub_server: TournamentUi.PubSub,
   live_view: [signing_salt: "LJ+R29Mw"]
 
-# Configure esbuild (the version is required)
 config :esbuild,
   version: "0.25.4",
   tournament_ui: [
@@ -39,7 +41,6 @@ config :esbuild,
     env: %{"NODE_PATH" => [Path.expand("../deps", __DIR__), Mix.Project.build_path()]}
   ]
 
-# Configure tailwind (the version is required)
 config :tailwind,
   version: "4.1.12",
   tournament_ui: [
@@ -50,14 +51,21 @@ config :tailwind,
     cd: Path.expand("..", __DIR__)
   ]
 
-# Configure Elixir's Logger
+# The nix devshell exports MIX_TAILWIND_PATH / MIX_ESBUILD_PATH because the
+# binaries these packages download are dynamically linked and cannot exec on
+# NixOS; when the vars are unset (e.g. plain macOS), the download path is used.
+if tailwind_path = System.get_env("MIX_TAILWIND_PATH") do
+  config :tailwind, path: tailwind_path
+end
+
+if esbuild_path = System.get_env("MIX_ESBUILD_PATH") do
+  config :esbuild, path: esbuild_path
+end
+
 config :logger, :default_formatter,
   format: "$time $metadata[$level] $message\n",
   metadata: [:request_id]
 
-# Use Jason for JSON parsing in Phoenix
 config :phoenix, :json_library, Jason
 
-# Import environment specific config. This must remain at the bottom
-# of this file so it overrides the configuration defined above.
 import_config "#{config_env()}.exs"

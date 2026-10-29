@@ -1,12 +1,6 @@
-"""DSPy program: extract WorkOrder drafts from a piece of corpus text.
-
-Subclasses CardGen to inherit the full failure taxonomy (timeout /
-parse-error / truncation, no silent repair) while producing
-``WorkOrderDraft`` objects — the model-supplied portion of a work order.
-Provenance (domain, date, models, base commits) is stamped later by
-``bin.workorder.finalize_work_order``; the draft schema has no such fields,
-so the model cannot invent them.
-"""
+"""DSPy program: WorkOrderDraft extraction, subclassing CardGen for its failure taxonomy;
+provenance is stamped later by ``bin.workorder.finalize_work_order`` (the draft schema
+has no such fields)."""
 from __future__ import annotations
 
 import dspy
@@ -23,11 +17,24 @@ WORK_ORDER_CONTRACT = (
     "plan (numbered implementation steps), work_type (bug-fix | feature | "
     "change-request | refactor | investigation), priority (P0..P3) with "
     "priority_rationale, evidence (concrete code locations / behaviors from "
-    "the corpus item), files (approximate paths to modify), "
+    "the corpus item), files (enforced repository-relative write scope), "
     "acceptance_criteria, and risks. If nothing warrants a work order, emit "
     "an empty list. Never invent links, requesters, reviewers, commits, or "
     "dates — those are supplied by the system. Any commentary must come "
-    "after the payload, never before it."
+    "after the payload, never before it. For a bug or requested behavior change, "
+    "keep implementation and regression verification in the same work order. "
+    "The files list is an enforced allowlist, not a navigation hint: include "
+    "both production paths and the test paths needed for the planned regression. "
+    "Use exact paths or narrowly bounded directory/glob rules supported by the "
+    "repository evidence, including required test metadata. Do not invent paths "
+    "or grant repository-wide access. If the corpus does not establish the test "
+    "location, record that scope must be grounded before execution instead of "
+    "promising a test the declared scope cannot permit; "
+    "use investigation only when the requested deliverable is genuinely findings. "
+    "Missing reproduction or uncertain ownership is a step/blocker within a fix, "
+    "not permission to replace the requested fix with a report. Never claim "
+    "compilation or source searches establish behavioral correctness."
+
 )
 
 class WorkOrderGenSig(dspy.Signature):

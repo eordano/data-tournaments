@@ -1,29 +1,14 @@
-"""foundry_stories adapter: catalyrst story.md files as review evidence.
-
-A "story" is the catalyrst sites experiment artifact
-(``packages/features/src/stories/<surface>/<slug>/story.md``): YAML
-frontmatter carrying the hypothesis (statement + because), the metric
-(primary / numerator / denominator / guardrails), the decision rule and the
-experiment block, followed by prose sections (events table, wiring,
-data-reality caveats). ``spec.stories.tsx`` beside it is generated FROM the
-story — the story.md is the source of truth and the only thing this
-adapter reads.
-
-Each story becomes one EvidenceRef whose excerpt is a normalized digest of
-the frontmatter (id, status, hypothesis, metric, decision) plus the opening
-prose — enough for a featuresweep lens or a human judge to review the
-experiment design without the full file. Stories are team-authored:
-TIER2_INTERNAL.
-
-Digest determinism: ``revision`` is a short hash of the file's bytes and
-``retrieved_at`` is left empty, so re-collecting an unchanged tree yields
-byte-identical EvidenceRefs (mtimes never leak into digests).
+"""foundry_stories adapter: catalyrst
+``packages/features/src/stories/<surface>/<slug>/story.md`` (YAML frontmatter:
+hypothesis, metric, decision rule, experiment; then prose) -> one TIER2_INTERNAL
+EvidenceRef whose excerpt digests the frontmatter plus opening prose.
+``spec.stories.tsx`` is generated from the story and not read. ``revision`` is a hash of
+the bytes and ``retrieved_at`` is empty, so unchanged trees re-collect byte-identically.
 """
 from __future__ import annotations
 
 import hashlib
 from pathlib import Path
-from typing import Optional
 
 import yaml
 
@@ -32,8 +17,7 @@ from bin.landscape.evidence import EvidenceRef, SourceType, TrustTier
 
 
 class FoundryStoryError(ValueError):
-    """Malformed story.md. Raised loudly — a silently skipped story would
-    hide a hole in review coverage."""
+    """Malformed story.md; raised, never skipped."""
 
 
 def _split_frontmatter(text: str, path: str) -> tuple[dict, str]:
@@ -84,17 +68,10 @@ def _story_summary(meta: dict, body: str) -> str:
 
 
 def collect(
-    config: dict, *, why: str, limits: Optional[dict] = None
+    config: dict, *, why: str, limits: dict | None = None
 ) -> list[EvidenceRef]:
-    """Adapter entrypoint.
-
-    config: ``root`` (required — the stories tree, e.g.
-    ``.../packages/features/src/stories``), ``surfaces`` (optional list of
-    first-level directory names to include, e.g. ``["foundry",
-    "landings"]``; default all).
-    limits: ``max_stories`` (default 200), ``max_chars`` (per-story excerpt
-    bound).
-    """
+    """config: ``root`` (stories tree, required), ``surfaces`` (first-level dirs, default
+    all); limits: ``max_stories`` (200), ``max_chars``."""
     root = Path(config.get("root", ""))
     if not config.get("root"):
         raise FoundryStoryError("foundry_stories config requires 'root'")

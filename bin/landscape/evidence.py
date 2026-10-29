@@ -1,25 +1,14 @@
-"""EvidenceRef: one normalized, trust-tiered piece of evidence.
+"""EvidenceRef: the frozen, content-addressed atom of a landscape (``digest``/``id``
+derive from the content fields).
 
-An EvidenceRef is the atom of a project landscape: a pointer to something a
-system adapter retrieved (git state, a GitHub issue, a CI build, a doc, a
-chat excerpt, an MCP resource) plus a bounded excerpt and the reason it was
-selected. It is frozen and content-addressed: ``digest`` (and the
-digest-derived ``id``) are computed from the content fields, so any change to
-the content is a different EvidenceRef.
-
-Trust tiers (drive role-shaping in bin.landscape.pack):
-
-* TIER1_SYSTEM   — system-captured facts (git commits, CI results). Cannot be
-                   forged by a model or an external author.
-* TIER2_INTERNAL — team-authored content (internal docs, our issue text).
-* TIER3_EXTERNAL — untrusted external text (third-party issues, chat from
-                   outside, scraped pages). Must never reach the executor
-                   role and never selects tools or approves anything.
+Trust tiers (drive role-shaping in bin.landscape.pack): TIER1_SYSTEM system-captured
+facts; TIER2_INTERNAL team-authored; TIER3_EXTERNAL untrusted external text, never
+reaches the executor role and never selects tools or approves anything.
 """
 from __future__ import annotations
 
 from enum import Enum
-from typing import Any, Optional
+from typing import Any
 
 import pydantic
 
@@ -45,8 +34,7 @@ class TrustTier(str, Enum):
     TIER3_EXTERNAL = "tier3_external"
 
 class BrowsableLink(WorkOrderLink):
-    """WorkOrderLink (https-only validation inherited) frozen for use inside
-    immutable landscape artifacts."""
+    """Frozen WorkOrderLink (https-only)."""
 
     model_config = pydantic.ConfigDict(frozen=True)
 
@@ -59,7 +47,7 @@ class EvidenceRef(pydantic.BaseModel):
     retrieved_at: str = ""
     trust_tier: TrustTier
     excerpt: str = ""
-    browsable_link: Optional[BrowsableLink] = None
+    browsable_link: BrowsableLink | None = None
     why_selected: str = ""
 
     @pydantic.field_validator("canonical_uri")
@@ -98,6 +86,5 @@ class EvidenceRef(pydantic.BaseModel):
     @pydantic.computed_field  # type: ignore[prop-decorator]
     @property
     def id(self) -> str:
-        """Short content-derived id for citation (stable, collision-unlikely
-        at landscape scale; the full digest disambiguates if ever needed)."""
+        """Short content-derived citation id; the full digest disambiguates."""
         return "ev-" + self.digest[:16]

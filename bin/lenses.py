@@ -1,21 +1,9 @@
-"""Lens registry: adversarial review lenses as versioned prompt data.
-
-A lens is a named review perspective with the burden of REFUTATION: it gets
-a finding's dossier and must try to knock the finding down; CONFIRM is what
-survives. Lens prompts live in the prompt registry (bin/prompts.py) under
-``lens:<name>`` so SweepSpecs reference them as data (``prompt_ref``) and
-the optimizer / review-rule pipeline can revise them per version instead of
-editing code.
-
-``ensure_default_lenses()`` seeds the shipped set idempotently (push is a
-no-op on identical text). The bugsweep trio mirrors the lenses the August
-campaigns ran by hand; the featuresweep lenses encode the creator-hub audit
-methodology (fake-success, metric wiring); the slop lens encodes the
-hot-or-slop definition — hot = the artifact maintains its own internal
-rules, slop = it breaks basic physical/narrative coherence.
-
-``resolve(prompt_ref)`` fetches a lens prompt by ``name`` or
-``name@label`` reference.
+"""Lens registry: adversarial review lenses (burden of REFUTATION; CONFIRM is what
+survives) as versioned prompt data under ``lens:<name>`` in bin/prompts.py, referenced
+by SweepSpec ``prompt_ref``. The bugsweep trio mirrors the August campaigns;
+featuresweep lenses encode the creator-hub audit (fake-success, metric wiring); the
+slop lens encodes hot-or-slop (hot keeps its own internal rules, slop breaks basic
+coherence).
 """
 from __future__ import annotations
 
@@ -96,8 +84,7 @@ DEFAULT_LENSES: dict[str, str] = {
 
 
 def ensure_default_lenses() -> dict[str, int]:
-    """Seed the shipped lens prompts; returns {name: version}. Idempotent —
-    re-pushing identical text returns the existing version."""
+    """Seed the shipped lenses; returns {name: version}; idempotent on identical text."""
     return {
         name: prompts.push(name, text, labels=["production"])
         for name, text in DEFAULT_LENSES.items()
@@ -111,7 +98,5 @@ def resolve(prompt_ref: str) -> str:
 
 
 def resolve_panel(spec) -> dict[str, str]:
-    """{lens name: prompt text} for a SweepSpec's panel. Raises LookupError
-    on the first unresolvable ref — a sweep must not start with a missing
-    lens."""
+    """{lens name: prompt text}; LookupError on the first unresolvable ref."""
     return {lens.name: resolve(lens.prompt_ref) for lens in spec.panel.lenses}

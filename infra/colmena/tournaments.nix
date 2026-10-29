@@ -1,7 +1,4 @@
-{
-  ...
-}:
-{
+_: {
   services.nginx.virtualHosts."tournaments.example.com" = {
     forceSSL = true;
     useACMEHost = "example.com";

@@ -1,21 +1,13 @@
 """Generate an opencode runner pack from a SweepSpec.
 
-Emits the three-markdown-file pattern (custom command + orchestrator
-agent + one lens-worker agent per panel lens) into an ``.opencode/``
-tree, so `/sweep-<name>` in opencode drives a real sweep. The generated
-orchestrator deliberately owns NO judgment about the loop: it shells
-``bin/campaigns.py`` for every state change and treats the CLI's
-refusals (batching incomplete, rounds.max reached, lens not in panel) as
-the process itself — the fail-closed guards stay server-side, which is
-exactly what the community ``/goal`` pattern lacks (a model deciding for
-itself when it has converged).
+Writes a custom command + orchestrator agent + one lens-worker agent per panel lens
+into ``.opencode/`` so `/sweep-<name>` drives a real sweep. The orchestrator owns NO
+judgment about the loop: it shells ``bin/campaigns.py`` for every state change and
+treats its refusals (batching incomplete, rounds.max reached, lens not in panel) as the
+process. Lens workers get the registry prompt (``bin/lenses.py`` resolve) baked in and
+must reply ``VERDICT: CONFIRM|REFUTE`` with a rationale, editing nothing.
 
-Lens workers get the lens's registry prompt (``bin/lenses.py`` resolve)
-baked in at generation time, plus a strict I/O contract: read the
-finding dossier via the CLI, reply ``VERDICT: CONFIRM|REFUTE`` with a
-rationale, edit nothing.
-
-CLI (also exposed as ``campaigns.py runner-pack``):
+CLI (also ``campaigns.py runner-pack``):
   runner_pack.py --spec-file S --name N [--out-dir .opencode] [--campaign C]
 """
 from __future__ import annotations
@@ -25,13 +17,12 @@ import json
 import re
 import sys
 from pathlib import Path
-from typing import Optional
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from bin import sweep_spec as sweep_spec_mod  # noqa: E402
+from bin import sweep_spec as sweep_spec_mod
 
 
 class RunnerPackError(RuntimeError):
@@ -153,11 +144,10 @@ def generate(
     *,
     name: str,
     out_dir: str = ".opencode",
-    campaign: Optional[str] = None,
+    campaign: str | None = None,
 ) -> list[str]:
-    """Write the pack; returns written paths. Refuses when the spec's
-    runner driver isn't opencode — a pack for a sweep that declares a
-    different driver would be a lie."""
+    """Write the pack, returning paths; refuses unless the spec's runner driver is
+    opencode."""
     spec = sweep_spec_mod.validate_spec(spec_payload)
     if spec.runner is None or spec.runner.driver != "opencode":
         raise RunnerPackError(
@@ -167,8 +157,8 @@ def generate(
     slug = _slug(name)
     campaign = campaign or name
     out = Path(out_dir)
-    (out / "commands").mkdir(parents=True, exist_ok=True)
-    (out / "agents").mkdir(parents=True, exist_ok=True)
+    for sub in ("commands", "agents"):
+        (out / sub).mkdir(parents=True, exist_ok=True)
 
     written: dict[Path, str] = {
         out / "commands" / f"sweep-{slug}.md": _command_md(slug, campaign, spec),
@@ -183,7 +173,7 @@ def generate(
     return [str(p) for p in written]
 
 
-def main(argv: Optional[list[str]] = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="runner_pack.py", description=__doc__.splitlines()[0])
     p.add_argument("--spec-file", required=True)
     p.add_argument("--name", required=True)

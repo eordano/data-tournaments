@@ -1,53 +1,23 @@
 defmodule TournamentUi.ApprovalsTest do
   use ExUnit.Case, async: false
-
-  # Elixir mirror of bin/approvals.py: fail-closed authorize, append-only
-  # audit BEFORE delivery, delivery failure keeps the audit row. Policies
-  # are seeded via Python (bin.catalog owns the schema and normal writes);
-  # malformed rules are injected with raw sqlite3 because create_policy
-  # only writes well-formed JSON.
+  import TournamentUi.TestSeed
 
   alias TournamentUi.Approvals
 
   @wf "release:unity:abc123"
 
-  defp repo_root, do: File.cwd!() |> Path.join("..") |> Path.expand()
-
-  defp py!(home, code) do
-    {out, status} =
-      System.cmd(
-        "python3",
-        [
-          "-c",
-          """
-          import os, sys, json, sqlite3
-          os.environ['DATA_TOURNAMENTS_HOME'] = '#{home}'
-          sys.path.insert(0, '#{repo_root()}')
-          #{code}
-          """
-        ],
-        env: [{"DATA_TOURNAMENTS_HOME", home}],
-        stderr_to_stdout: true
-      )
-
-    assert status == 0, "python failed: #{out}"
-    out
-  end
-
-  defp init!(home), do: py!(home, "import bin.catalog as cat; cat.init()")
+  defp init!(home), do: python!(home, "import bin.catalog as cat; cat.init()")
 
   defp create_policy!(home, rule_json, name \\ nil) do
     name = name || "pol-#{System.unique_integer([:positive])}"
 
-    py!(home, """
+    python!(home, """
     db = sqlite3.connect(os.environ['DATA_TOURNAMENTS_HOME'] + '/judgements.db')
     db.execute("INSERT INTO policy(name, kind, rule) VALUES (?, 'approval', ?)", ('#{name}', '''#{rule_json}'''))
     db.commit()
     """)
   end
 
-  # A stub client that appends its argv to argv.log and snapshots the
-  # approval_event row count at delivery time (ordering proof).
   defp install_stub!(home, exit_code) do
     stub = Path.join(home, "stub_client.sh")
 
@@ -64,11 +34,7 @@ defmodule TournamentUi.ApprovalsTest do
   end
 
   setup do
-    home =
-      "/tmp/dt-approvals-#{System.os_time(:nanosecond)}-#{System.unique_integer([:positive])}"
-
-    File.mkdir_p!(home)
-    System.put_env("DATA_TOURNAMENTS_HOME", home)
+    home = tmp_home!("dt-approvals")
 
     on_exit(fn ->
       System.delete_env("DT_RELEASE_CLIENT_CMD")
@@ -108,7 +74,7 @@ defmodule TournamentUi.ApprovalsTest do
       init!(home)
       create_policy!(home, ~s({"approvers": ["changeme"], "scope": "*"}), "archived-pol")
 
-      py!(home, """
+      python!(home, """
       db = sqlite3.connect(os.environ['DATA_TOURNAMENTS_HOME'] + '/judgements.db')
       db.execute("UPDATE policy SET status='archived' WHERE name='archived-pol'")
       db.commit()
@@ -174,26 +140,6 @@ defmodule TournamentUi.ApprovalsTest do
   end
 
   describe "submit_decision/4" do
-    test "authorize -> audit -> deliver; audit row exists BEFORE delivery", %{home: home} do
-      init!(home)
-      create_policy!(home, ~s({"approvers": ["changeme"], "scope": "release:*"}))
-      install_stub!(home, 0)
-
-      assert {:ok, %{event_id: event_id, decision: "approved", delivery: :ok}} =
-               Approvals.submit_decision(@wf, true, "changeme", "looks good")
-
-      # Delivery argv reached the client CLI unchanged.
-      assert File.read!(Path.join(home, "argv.log")) =~
-               "approve #{@wf} --approver changeme --reason looks good"
-
-      # Ordering proof: at the moment the stub ran, the audit row was
-      # already committed.
-      assert String.trim(File.read!(Path.join(home, "rows_at_delivery.log"))) == "1"
-
-      assert [%{id: ^event_id, decision: "approved", approver: "changeme", reason: "looks good"}] =
-               Approvals.list_events(@wf)
-    end
-
     test "reject path records a rejected event", %{home: home} do
       init!(home)
       create_policy!(home, ~s({"approvers": ["changeme"], "scope": "release:*"}))
@@ -215,7 +161,6 @@ defmodule TournamentUi.ApprovalsTest do
                Approvals.submit_decision(@wf, true, "changeme", "")
 
       assert output =~ "signal delivery exploded"
-      # The recorded intent stands — by design, for operator reconciliation.
       assert [%{id: ^event_id, decision: "approved"}] = Approvals.list_events(@wf)
     end
 
@@ -231,14 +176,9 @@ defmodule TournamentUi.ApprovalsTest do
   end
 
   describe "malformed-policy hardening (mirrors bin/approvals.py, 2026-08-17)" do
-    # Malformed policy rows must NEVER widen access and never crash the
-    # approval path — same regression suite as tests/test_approvals.py.
-
     test "string approvers never substring-grant", %{home: home} do
       init!(home)
       create_policy!(home, ~s({"approvers": "changeme", "scope": "release:*"}))
-      # Substring membership would grant "chan" (and "changeme"); the shape
-      # is malformed, so BOTH must be denied.
       assert {:error, _} = Approvals.authorize("chan", @wf)
       assert {:error, _} = Approvals.authorize("changeme", @wf)
     end

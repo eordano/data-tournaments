@@ -1,28 +1,9 @@
 defmodule TournamentUiWeb.JudgementExportController do
   @moduledoc """
-  /api/judgements/export — JSONL export of judgements, optionally filtered
-  by rubric, rater type and domain.
-
-  One JSON object per line. Designed to be fed straight into a fine-tuning
-  harness (TRL, Axolotl, etc.) — see docs/judgement-fabric.md "Training
-  pipeline" section.
-
-  ## Scope matches the page
-
-  With no `rubric` param the export covers `TournamentUi.Judgement`'s
-  `pair_rubrics/0` — the same set /results renders. This controller used to
-  default to one hardcoded rubric name while the page read a list, so after
-  the rubric moved the export returned none of the judgements new work
-  produced. There is no rubric name in this file for that reason.
-
-  Query params:
-    * rubric      (optional; default: every pair rubric on disk)
-    * rater_type  (optional: "human" | "llm" | "agent" | "programmatic")
-    * domain      (optional domain name)
-
-  Response:
-    Content-Type: application/x-ndjson
-    Content-Disposition: attachment; filename="judgements-<scope>.jsonl"
+  /api/judgements/export — JSONL (one object per line, `application/x-ndjson`, filename
+  `judgements-<scope>.jsonl`) filtered by `rubric` (default: every pair rubric from
+  `Judgement.pair_rubrics/0`, the same set /results renders — no rubric name lives here),
+  `rater_type` ("human" | "llm" | "agent" | "programmatic") and `domain`.
   """
   use TournamentUiWeb, :controller
   alias TournamentUi.Judgement

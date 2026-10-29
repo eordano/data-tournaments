@@ -1,11 +1,8 @@
-"""Starter: kick off a release, optionally send the approval signal, await result.
+"""Kick off a release, optionally send the approval signal, await the result.
 
-Usage (dev server + worker already running):
-    .venv/bin/python starter.py <commit-sha> [--approve|--reject|--no-signal]
+Usage (dev server + worker running): .venv/bin/python starter.py <commit-sha> [--approve|--reject|--no-signal]
 
-Demonstrates the workflow_id convention release:<repo>:<commit> — starting the
-same (repo, commit) twice while running fails with WorkflowAlreadyStartedError,
-which is exactly the idempotence we want for releases.
+workflow_id is release:<repo>:<commit>, so a second start of a running (repo, commit) fails with WorkflowAlreadyStartedError.
 """
 
 from __future__ import annotations
@@ -13,11 +10,10 @@ from __future__ import annotations
 import asyncio
 import sys
 
-from temporalio.client import Client
-
 from models import ApprovalDecision, ReleaseRequest
-from workflow import UnityReleaseWorkflow, workflow_id_for
+from temporalio.client import Client
 from worker import TASK_QUEUE
+from workflow import UnityReleaseWorkflow, workflow_id_for
 
 REPO = "decentraland/unity-explorer"
 

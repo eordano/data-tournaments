@@ -1,7 +1,7 @@
 {
   description = "data-tournaments lint-jail toolchain — the pinned environment C# build/test runners execute in";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/64c08a7ca051951c8eae34e3e3cb1e202fe36786";
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/e94cb152ed51bd6e24eb4a41f1460252beb52cd2";
 
   outputs =
     { self, nixpkgs }:

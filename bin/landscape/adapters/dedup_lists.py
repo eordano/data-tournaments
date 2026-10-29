@@ -1,26 +1,14 @@
-"""dedup_lists adapter: freeze the campaign's dedup-gate inputs as evidence.
-
-The August bugsweeps gated candidates BEFORE lane assignment against three
-system-queried lists: ``open-prs.tsv`` (number\\tbranch\\ttitle),
-``inflight.tsv`` (the team's in-flight tracking sheet) and
-``prior-campaign-slugs.txt`` (one slug per line — prior lanes are OUT).
-
-This adapter produces ONE EvidenceRef per provided list (not per row):
-``dedup:<kind>@<sha256[:12] of content>`` — the content hash makes the URI
-(and digest) change exactly when the list content changes.
-
-Trust rule: these are system-queried repository/campaign state, not human
-prose — TIER1_SYSTEM.
-
-Digest determinism: ``retrieved_at`` defaults to "" (or the optional
-``retrieved_at`` config value); nothing is stamped from the wall clock.
+"""dedup_lists adapter: one TIER1_SYSTEM EvidenceRef per provided list
+(``open-prs.tsv`` number\\tbranch\\ttitle, ``inflight.tsv``,
+``prior-campaign-slugs.txt`` one slug per line), uri
+``dedup:<kind>@<sha256[:12] of content>``. ``retrieved_at`` defaults to "" (or the
+config value); never the wall clock.
 """
 from __future__ import annotations
 
 import hashlib
-from typing import Optional
 
-from bin.landscape.adapters._text import bounded_excerpt
+from bin.landscape.adapters._text import bounded_excerpt, limit_bounds
 from bin.landscape.adapters.slack_csv import redact_text
 from bin.landscape.evidence import (
     MAX_EXCERPT_CHARS,
@@ -28,6 +16,7 @@ from bin.landscape.evidence import (
     SourceType,
     TrustTier,
 )
+
 
 class DedupPayloadError(ValueError):
     """dedup_lists config is missing every known list."""
@@ -80,23 +69,17 @@ def list_ref(
     )
 
 def collect(
-    config: dict, *, why: str, limits: Optional[dict] = None
+    config: dict, *, why: str, limits: dict | None = None
 ) -> list[EvidenceRef]:
-    """Adapter entrypoint. config: any of ``open_prs_tsv`` /
-    ``inflight_tsv`` / ``prior_slugs_text`` (raw file content strings; at
-    least one required) + optional ``retrieved_at``.
-
-    An EMPTY provided list is still one ref ("0 rows" is real system state:
-    nothing in flight); only the absence of every list key is an error.
-    """
+    """config: any of ``open_prs_tsv`` / ``inflight_tsv`` / ``prior_slugs_text`` (raw
+    content, at least one) + optional ``retrieved_at``. An empty list is still one ref;
+    only no list key at all is an error."""
     if not any(key in config for key in _KINDS):
         raise DedupPayloadError(
             "dedup_lists config requires at least one of: "
             + ", ".join(sorted(_KINDS))
         )
-    limits = limits or {}
-    max_entries = max(1, int(limits.get("max_items", 10)))
-    max_chars = int(limits.get("max_chars", MAX_EXCERPT_CHARS))
+    max_entries, max_chars = limit_bounds(limits, 10)
     retrieved_at = str(config.get("retrieved_at", ""))
     refs: list[EvidenceRef] = []
     for key, (kind, role) in _KINDS.items():

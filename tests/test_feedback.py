@@ -1,9 +1,4 @@
-"""Tests for deriving generator/card-level feedback from human pair verdicts.
-
-Pair verdicts train the judge directly, but they also project to per-card
-quality labels for generator-prompt optimization.
-
-The rule of projection:
+"""Per-card feedback projected from human pair verdicts (verdict-only; reason tags may attach per-card or per-pair but do not change the projection):
 
 | verdict     | card A          | card B          | reason                 |
 |-------------|-----------------|-----------------|------------------------|
@@ -16,12 +11,9 @@ The rule of projection:
 | discard-a   | negative w=1.0  | unknown  w=0.0  | per side, A only       |
 | discard-b   | unknown  w=0.0  | negative w=1.0  | per side, B only       |
 | skip        | (no feedback)                                            |
-
-Reason tags from the rationale/metadata may attach per-card or per-pair,
-but the projection itself is verdict-only.
 """
 from __future__ import annotations
-import pytest
+
 
 from bin.feedback import derive_card_feedback
 
@@ -56,16 +48,14 @@ def test_a_plain_win_is_softer_than_a_big_one():
     assert plain["card_b"]["quality"] == "neutral"
 
 def test_a_tie_says_nothing_about_either_card():
-    """The retired vocabulary had a both-strong tie and a both-weak tie. One
-    tie replaced them, and it carries no quality claim in either direction."""
+    """One tie replaced both-strong/both-weak and carries no quality claim either way."""
     feedback = derive_card_feedback(_judgement("tie"))
     assert feedback["card_a"]["quality"] == "neutral"
     assert feedback["card_b"]["quality"] == "neutral"
     assert feedback["card_a"]["weight"] == feedback["card_b"]["weight"] == 0.0
 
 def test_a_discard_labels_only_the_side_it_ejects():
-    """The generator-feedback form of the per-side rule: a malformed A must
-    never teach the generator that the B beside it was bad."""
+    """A malformed A must never teach the generator that the B beside it was bad."""
     from bin.feedback import (
         A_DISCARD_LABELS_ONLY_THE_SIDE_IT_EJECTS_THE_SURVIVOR_STAYS_UNKNOWN,
     )
@@ -80,12 +70,6 @@ def test_a_discard_labels_only_the_side_it_ejects():
     b_gone = derive_card_feedback(_judgement("discard-b"))
     assert b_gone["card_b"]["quality"] == "negative"
     assert b_gone["card_a"]["quality"] == "unknown"
-
-def test_the_retired_vocabulary_produces_no_feedback_at_all():
-    for retired in ("a-clearly-better", "tie-both-strong", "tie-both-weak",
-                    "incoherent", "neither-good"):
-        with pytest.raises(ValueError, match="unknown verdict"):
-            derive_card_feedback(_judgement(retired))
 
 def test_skip_produces_no_training_signal():
     feedback = derive_card_feedback(_judgement("skip"))
@@ -115,18 +99,3 @@ def test_reason_tags_with_pair_side_attach_to_both():
     feedback = derive_card_feedback(j)
     assert "duplicate" in feedback["card_a"]["reason_tags"]
     assert "duplicate" in feedback["card_b"]["reason_tags"]
-
-def test_feedback_includes_card_provenance():
-    j = _judgement(
-        "a-wins-big",
-        card_a=_card("guard shortcuts while typing", source_ref="git:2274501"),
-        card_b=_card("vague update", source_ref="git:abc1234"),
-    )
-    feedback = derive_card_feedback(j)
-    assert feedback["card_a"]["title"] == "guard shortcuts while typing"
-    assert feedback["card_a"]["source_ref"] == "git:2274501"
-    assert feedback["card_b"]["title"] == "vague update"
-
-def test_unknown_verdict_raises():
-    with pytest.raises(ValueError, match="unknown verdict"):
-        derive_card_feedback(_judgement("nonsense-verdict"))

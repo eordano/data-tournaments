@@ -1,26 +1,9 @@
-"""UnityReleaseWorkflow — durable release pipeline for unity-explorer.
-
-Stages:
-    assemble_context -> generate_workorders -> judging_gate
-    -> WAIT for human approval Signal (durable timer timeout, default 24h)
-    -> sandbox_preflight -> build -> canary
-    -> monitor_window (durable timer) -> promote
-Reject / timeout / gate-failure path -> rollback -> terminal "rolled_back".
-
-Determinism rules honored: no I/O, no datetime.now(), no random in the
-workflow body — only Temporal primitives (execute_activity, wait_condition,
-workflow.now/timers). All side effects live in activities.py.
-
-workflow_id convention: release:<repo>:<commit>  (see starter.py) — gives
-idempotence (duplicate starts of the same release are rejected by the server)
-and provenance for free.
-"""
+"""Durable release pipeline for unity-explorer: context -> workorders -> judging gate -> human approval Signal (durable timeout, default 24h) -> sandbox preflight -> build -> canary -> monitor timer -> promote; reject / timeout / gate failure -> rollback -> "rolled_back". No I/O, datetime.now() or random in the workflow body; side effects live in activities.py. workflow_id release:<repo>:<commit> (see starter.py) gives idempotence and provenance."""
 
 from __future__ import annotations
 
 import asyncio
 from datetime import timedelta
-from typing import Optional
 
 from temporalio import workflow
 from temporalio.common import RetryPolicy
@@ -68,23 +51,18 @@ ROLLBACK_RETRY = RetryPolicy(
 STUB_TIMEOUT = timedelta(seconds=30)
 
 def workflow_id_for(repo: str, commit: str) -> str:
-    """workflow_id convention: release:<repo>:<commit>."""
     return f"release:{repo}:{commit}"
 
 @workflow.defn
 class UnityReleaseWorkflow:
     def __init__(self) -> None:
-        self._approval: Optional[ApprovalDecision] = None
+        self._approval: ApprovalDecision | None = None
         self._stages: list[StageResult] = []
         self._current_stage: str = "created"
 
     @workflow.signal
     def submit_approval(self, decision: ApprovalDecision) -> None:
-        """Human approval Signal — sent by Phoenix LiveView button / CLI.
-
-        First decision wins; later duplicates are ignored (signals must be
-        tolerant of redelivery/dedup concerns on the sender side).
-        """
+        """Approval Signal from Phoenix/CLI; first decision wins, duplicates ignored."""
         if self._approval is None:
             self._approval = decision
 

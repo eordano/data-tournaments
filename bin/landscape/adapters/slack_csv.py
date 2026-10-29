@@ -1,30 +1,16 @@
-"""slack_csv adapter: parse an ALREADY-EXPORTED Slack #bug-reporting CSV
-(the August bugsweeps' slack-bugs.csv shape) into frozen EvidenceRefs.
-
-CSV header: ``ts,date,replies,text`` — one workflow submission per row. The
-``text`` column usually carries the bug-report template (TITLE / DESCRIPTION /
-STR / SYSTEM / REPRODUCTION INDEX / REPORTER ...) but free-form prose is
-tolerated: unparsed text is excerpted as-is (after redaction).
-
-Trust rule: Slack reports are human-authored external prose — TIER3_EXTERNAL,
-always. Excerpts are REDACTED before freezing: ``<@U…>`` mentions become
-``<@user>`` and token-like strings (xox?-, sk-, ghp\\_, long hex, long base64)
-become ``[REDACTED]``. ``redact_text`` is the shared redaction helper for all
-signal adapters (sentry_csv / github_autoclosed import it).
-
-Digest determinism: ``retrieved_at`` is stamped from the row's ``date``
-column (export data), never the wall clock, so re-parsing the same CSV yields
-byte-identical digests.
+"""slack_csv adapter: exported #bug-reporting CSV (header ``ts,date,replies,text``) ->
+TIER3_EXTERNAL refs. ``text`` usually follows the bug template (TITLE / DESCRIPTION /
+STR / SYSTEM / REPRODUCTION INDEX / REPORTER ...); free-form prose is excerpted as-is.
+``redact_text`` (shared with sentry_csv / github_autoclosed) rewrites ``<@U…>`` to
+``<@user>`` and token shapes (xox?-, sk-, ghp\\_, long hex, long base64) to
+``[REDACTED]``. ``retrieved_at`` comes from ``date``, never the wall clock.
 """
 from __future__ import annotations
 
-import csv
 import html
-import io
 import re
-from typing import Optional
 
-from bin.landscape.adapters._text import bounded_excerpt
+from bin.landscape.adapters._text import bounded_excerpt, csv_rows, limit_bounds
 from bin.landscape.evidence import (
     MAX_EXCERPT_CHARS,
     EvidenceRef,
@@ -32,9 +18,9 @@ from bin.landscape.evidence import (
     TrustTier,
 )
 
+
 class SlackPayloadError(ValueError):
-    """Malformed slack-bugs CSV row. Raised loudly — silently skipping
-    malformed evidence would hide data loss."""
+    """Malformed slack-bugs CSV row; raised, never skipped."""
 
 _MENTION_RE = re.compile(r"<@[UW][A-Z0-9]{2,}>")
 _TOKEN_RES = (
@@ -46,12 +32,8 @@ _TOKEN_RES = (
 )
 
 def redact_text(text: str) -> str:
-    """Redact user mentions and token-like strings from excerpt text.
-
-    ``<@U…>``/``<@W…>`` mentions -> ``<@user>``; anything matching a
-    token-like pattern -> ``[REDACTED]``. Applied AFTER html-unescaping and
-    BEFORE excerpting, so redacted forms are what gets frozen and digested.
-    """
+    """Mentions -> ``<@user>``, token-like strings -> ``[REDACTED]``; applied after
+    html-unescaping, before excerpting."""
     text = _MENTION_RE.sub("<@user>", text)
     for pat in _TOKEN_RES:
         text = pat.sub("[REDACTED]", text)
@@ -75,10 +57,7 @@ _FIELD_RE = re.compile(
 )
 
 def parse_template(text: str) -> dict[str, str]:
-    """Extract bug-template fields from a Slack report's text.
-
-    Returns {} for free-form text — callers must tolerate both shapes.
-    """
+    """Template fields, or {} for free-form text."""
     parts = _FIELD_RE.split(text)
     if len(parts) < 3:
         return {}
@@ -111,7 +90,7 @@ def parse_report(
     lines = [f"slack #bug-reporting ts={ts} date={date} replies={replies}"]
     if fields:
         for label in _TEMPLATE_FIELDS:
-            if label in fields and fields[label]:
+            if fields.get(label):
                 lines.append(f"{label}: {fields[label]}")
     else:
         lines.append(clean.strip())
@@ -129,22 +108,18 @@ def parse_report(
     )
 
 def parse_reports(
-    csv_text: str, *, why: str, limits: Optional[dict] = None
+    csv_text: str, *, why: str, limits: dict | None = None
 ) -> list[EvidenceRef]:
-    """Parse slack-bugs.csv text. Empty input -> empty list; malformed rows
-    raise, never skip."""
+    """Empty input -> []; malformed rows raise."""
     if not (csv_text or "").strip():
         return []
-    limits = limits or {}
-    max_items = max(1, int(limits.get("max_items", 50)))
-    max_chars = int(limits.get("max_chars", MAX_EXCERPT_CHARS))
-    rows = list(csv.DictReader(io.StringIO(csv_text)))[:max_items]
-    return [parse_report(r, why=why, max_chars=max_chars) for r in rows]
+    max_items, max_chars = limit_bounds(limits)
+    return [parse_report(r, why=why, max_chars=max_chars) for r in csv_rows(csv_text, max_items)]
 
 def collect(
-    config: dict, *, why: str, limits: Optional[dict] = None
+    config: dict, *, why: str, limits: dict | None = None
 ) -> list[EvidenceRef]:
-    """Adapter entrypoint for ALREADY-EXPORTED data. config: ``csv_text``."""
+    """config: ``csv_text``."""
     csv_text = config.get("csv_text")
     if csv_text is None:
         raise SlackPayloadError("slack_csv config requires csv_text")
