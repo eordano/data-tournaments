@@ -1,10 +1,7 @@
 { pkgs, sandboxedAgents }:
 let
   system = pkgs.stdenv.hostPlatform.system;
-  runtimePkgs = import sandboxedAgents.inputs.nixpkgs {
-    inherit system;
-    overlays = [ sandboxedAgents.overlays.default ];
-  };
+  runtimePkgs = sandboxedAgents.inputs.nixpkgs.legacyPackages.${system};
   source = sandboxedAgents.inputs.hermes-agent;
   patchedSource = runtimePkgs.applyPatches {
     name = "campaign-hermes-source";

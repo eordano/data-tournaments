@@ -390,9 +390,9 @@ def _record(job, state, detail, branch_id=None, *, not_before=''):
     from bin import campaign_automation as automation
     with dbutil.connect() as conn:
         automation._assert_run_lease(conn, int(job['run_id']))
-        campaign_loop._insert_activity(conn, job['campaign_id'], job['lane_id'], 'saturn-campaign-worker',
+        campaign_loop._insert_activity(conn, job['campaign_id'], job['lane_id'], 'campaign-worker',
                 'execution_'+state, {'message':detail, 'execution_id':job['id'], 'fix_branch_id':branch_id},
-                json.dumps({'actor':'saturn-campaign-worker','source':'systemd:campaign-worker',
+                json.dumps({'actor':'campaign-worker','source':'systemd:campaign-worker',
                             'origin_item_id':job['origin_item_id']}))
         conn.execute("UPDATE campaign_lane_execution SET state=?,detail=?,fix_branch_id=COALESCE(?,fix_branch_id),not_before=?,updated_at=datetime('now') WHERE id=?",
                      (state,detail,branch_id,not_before,job['id']))
@@ -466,9 +466,9 @@ def _defer_provider_restart(job, diagnostic):
         conn.execute('INSERT INTO campaign_lane_provider_retry(execution_id,attempt,diagnostic,not_before) VALUES (?,?,?,?)',
                      (job['id'], attempt, diagnostic, deadline))
         message = f'Model provider unavailable; delayed retry {attempt}/3 after {deadline} UTC. '+diagnostic
-        campaign_loop._insert_activity(conn, job['campaign_id'], job['lane_id'], 'saturn-campaign-worker',
+        campaign_loop._insert_activity(conn, job['campaign_id'], job['lane_id'], 'campaign-worker',
                 'execution_queued', {'message': message, 'execution_id': job['id'], 'provider_retry': attempt},
-                json.dumps({'actor': 'saturn-campaign-worker', 'source': 'systemd:campaign-worker',
+                json.dumps({'actor': 'campaign-worker', 'source': 'systemd:campaign-worker',
                             'origin_item_id': job['origin_item_id']}))
         conn.execute("UPDATE campaign_lane_execution SET state='queued',detail=?,not_before=?,updated_at=datetime('now') WHERE id=?",
                      (message, deadline, job['id']))

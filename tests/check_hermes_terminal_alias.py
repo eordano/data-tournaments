@@ -48,7 +48,8 @@ class ValidationPathTests(unittest.TestCase):
         tree = ast.parse(validation_path.read_text())
         function = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
                         and node.name == 'validate_tool_calls')
-        scope = {'ToolValidationVerdict': lambda **values: SimpleNamespace(**values),
+        scope = {**vars(__import__('agent.turn_tool_validation', fromlist=['validate_tool_calls'])),
+                 'ToolValidationVerdict': lambda **values: SimpleNamespace(**values),
                  'json': __import__('json'), '_partial_exit': lambda *args: {'failed': True},
                  'site_copy': lambda value: value,
                  'FINISH_REASON_LENGTH': __import__('hermes_constants').FINISH_REASON_LENGTH}

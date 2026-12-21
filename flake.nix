@@ -15,23 +15,24 @@
     flake-utils.lib.eachDefaultSystem (
       system:
       let
-        pythonOverlay = _final: prev: {
-          pythonPackagesExtensions = (prev.pythonPackagesExtensions or [ ]) ++ [
-            (pyFinal: _pyPrev: {
-              magicattr = pyFinal.callPackage ./packages/magicattr.nix { };
-              gepa = pyFinal.callPackage ./packages/gepa.nix { };
-              dspy = pyFinal.callPackage ./packages/dspy.nix { };
-            })
-          ];
+        pkgs =
+          if nixpkgs.lib.hasSuffix "-linux" system then
+            nixpkgs.legacyPackages.${system}
+          else
+            import nixpkgs {
+              inherit system;
+              config.allowUnsupportedSystem = true;
+            };
+
+        python = pkgs.python3.override {
+          packageOverrides = pyFinal: _pyPrev: {
+            magicattr = pyFinal.callPackage ./packages/magicattr.nix { };
+            gepa = pyFinal.callPackage ./packages/gepa.nix { };
+            dspy = pyFinal.callPackage ./packages/dspy.nix { };
+          };
         };
 
-        pkgs = import nixpkgs {
-          inherit system;
-          config.allowUnsupportedSystem = true;
-          overlays = [ pythonOverlay ];
-        };
-
-        pythonEnv = pkgs.python3.withPackages (
+        pythonEnv = python.withPackages (
           ps: with ps; [
             langfuse
             httpx

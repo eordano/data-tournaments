@@ -1,4 +1,0 @@
-+++ b/src/modules/analytics/beforeSend.spec.ts
-+++ b/src/modules/analytics/beforeSend.ts
---- a/src/modules/analytics/sentry.ts
-+++ b/src/modules/analytics/sentry.ts

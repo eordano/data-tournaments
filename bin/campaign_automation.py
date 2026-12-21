@@ -76,7 +76,7 @@ MAX_REPAIR_INFRA_FAILURES = 3
 REPAIR_INFRA_BACKOFF_SECONDS = 30
 RUN_LEASE_SECONDS = 120
 RUN_HEARTBEAT_SECONDS = 30
-WORKER_ACTOR = "saturn-campaign-worker"
+WORKER_ACTOR = "campaign-worker"
 WORKER_IDENTITY_SOURCE = "systemd:data-tournaments-campaign-worker"
 
 _DDL = """
@@ -730,7 +730,7 @@ CREATE TRIGGER IF NOT EXISTS campaign_automation_selection_resolution_integrity
       )
       AND event.run_id=NEW.run_id
       AND event.status='validating'
-      AND event.actor='saturn-campaign-worker'
+      AND event.actor='campaign-worker'
       AND event.identity_source='systemd:data-tournaments-campaign-worker'
       AND event.source='worker:campaign-automation:' || NEW.run_id || ':discard'
       AND event.trace_id=run.trace_id
@@ -862,7 +862,7 @@ CREATE TABLE IF NOT EXISTS campaign_automation_retry_event (
 );
 CREATE TRIGGER IF NOT EXISTS campaign_automation_retry_event_integrity
   BEFORE INSERT ON campaign_automation_retry_event
-  WHEN (NEW.worker_actor<>'saturn-campaign-worker')
+  WHEN (NEW.worker_actor<>'campaign-worker')
     OR (NEW.worker_source<>'worker:campaign-automation:' || (
           SELECT request.run_id FROM campaign_automation_retry_request request
           WHERE request.id=NEW.request_id) || ':retry')
@@ -915,7 +915,7 @@ CREATE TRIGGER IF NOT EXISTS campaign_automation_retry_event_integrity
             JOIN campaign_automation_run run ON run.id=request.run_id
             JOIN campaign_automation_event event ON event.id=NEW.campaign_event_id
             WHERE request.id=NEW.request_id AND event.run_id=run.id
-              AND event.actor='saturn-campaign-worker'
+              AND event.actor='campaign-worker'
               AND event.identity_source='systemd:data-tournaments-campaign-worker'
               AND event.source=NEW.worker_source AND event.trace_id=request.trace_id
               AND json_extract(event.detail_json,'$.event')='retry_' || NEW.state

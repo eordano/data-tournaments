@@ -225,7 +225,7 @@ def test_campaign_short_completion_fits_the_full_256k_window():
         )
     )
     # Budget preservation only: the live tokenizer/model path is validated separately.
-    assert 262_112 + forwarded["max_tokens"] == 262_144
+    assert 1_048_544 + forwarded["max_tokens"] == 1_048_576
 
 
 @pytest.mark.parametrize("fields,expected", [({}, 16384), ({"max_tokens": 32}, 32),
@@ -255,7 +255,7 @@ def test_auxiliary_budget_does_not_increase_tool_or_multi_message_calls(monkeypa
     assert forwarded["max_tokens"] == 8192
 
 
-@pytest.mark.parametrize("limit", [True, 0, -1, "16384", 1.5, 262144])
+@pytest.mark.parametrize("limit", [True, 0, -1, "16384", 1.5, 1048576])
 def test_auxiliary_limit_rejects_invalid_host_configuration(limit):
     with pytest.raises(ValueError, match="auxiliary output limit"):
         campaign_request_body("/v1/chat/completions", b"{}", auxiliary_max_tokens=limit)
@@ -288,7 +288,7 @@ def test_models_catalogue_is_local_host_owned_and_never_calls_upstream(monkeypat
                 "object": "model",
                 "owned_by": "data-tournaments",
                 "created": 0,
-                "context_length": 262_144,
+                "context_length": 1_048_576,
                 "max_completion_tokens": 65_536,
             }
         ],

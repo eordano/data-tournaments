@@ -2,7 +2,7 @@
 set -eu
 
 WO_FILE="${AGENT_WORKORDER_FILE:?AGENT_WORKORDER_FILE must point at the WorkOrder markdown}"
-AGENT="${AGENT_CLI:-claude-achtung-achtung}"
+AGENT="${AGENT_CLI:-agy-achtung-achtung}"
 
 PROMPT="You are fixing one bug in this Rust workspace (you are on branch ${BRANCH_NAME} at base ${BASE_SHA}).
 
@@ -22,4 +22,4 @@ HARD RULES:
 - Make the change minimal and root-caused. Do NOT commit — the platform
   commits for you."
 
-exec "$AGENT" -p "$PROMPT" --allowedTools "Bash,Read,Edit,Write" --max-turns 25
+exec "$AGENT" --print "$PROMPT" --mode accept-edits --disable-slash-commands

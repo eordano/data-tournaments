@@ -44,7 +44,7 @@ def _ledger(path: Path, count: int = 2) -> None:
                 "VALUES (7,?,?,?,?,?,?,?)",
                 (
                     "blocked" if event_id == 2 else "validating",
-                    "saturn-campaign-worker",
+                    "campaign-worker",
                     "systemd:data-tournaments-campaign-worker",
                     "worker:campaign-automation:7",
                     json.dumps({"validation_id": event_id, "error": "gate failed"}),
@@ -301,7 +301,7 @@ def test_envelope_carries_immutable_provenance_and_timestamp(tmp_path):
     assert envelope.body.trace_id == "a" * 32
     assert envelope.body.name == "campaign.blocked"
     assert envelope.body.input == {"run_id": 7, "campaign_id": 9}
-    assert envelope.body.metadata["actor"] == "saturn-campaign-worker"
+    assert envelope.body.metadata["actor"] == "campaign-worker"
     assert envelope.body.metadata["identity_source"] == "systemd:data-tournaments-campaign-worker"
     assert envelope.body.metadata["source"] == "worker:campaign-automation:7"
     assert len(envelope.body.metadata["detail_sha256"]) == 64
